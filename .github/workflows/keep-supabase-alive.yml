@@ -1,0 +1,30 @@
+name: Keep Supabase Alive
+
+on:
+  schedule:
+    # Ejecuta cada Lunes y Jueves a las 12:00 UTC (evita la pausa automática por 7 días de inactividad en Supabase)
+    - cron: '0 12 * * 1,4'
+  workflow_dispatch:
+
+jobs:
+  ping-supabase:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping ValorGT Supabase REST API
+        env:
+          SUPABASE_URL: "https://kcwfiruutezheudqxesv.supabase.co"
+          SUPABASE_ANON_KEY: "sb_publishable_mparhlydfWVr_CuSPk0nHQ_-3qNaTgO"
+        run: |
+          echo "Pinging Supabase project at $(date -u)..."
+          HTTP_STATUS=$(curl -sS -o /tmp/supabase_resp.txt -w "%{http_code}" \
+            "${SUPABASE_URL}/rest/v1/properties?select=id&limit=1" \
+            -H "apikey: ${SUPABASE_ANON_KEY}" \
+            -H "Authorization: Bearer ${SUPABASE_ANON_KEY}")
+          echo "HTTP Status: ${HTTP_STATUS}"
+          cat /tmp/supabase_resp.txt
+          echo ""
+          if [ "${HTTP_STATUS}" -lt 200 ] || [ "${HTTP_STATUS}" -ge 300 ]; then
+            echo "ERROR: Supabase did not return 2xx. Verifica si el proyecto está pausado en https://supabase.com/dashboard"
+            exit 1
+          fi
+          echo "Supabase activo y respondiendo correctamente."

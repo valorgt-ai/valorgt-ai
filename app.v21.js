@@ -1924,7 +1924,22 @@ function renderCatalogProperties() {
     });
 
     if (!properties || properties.length === 0) {
-        counter.innerText = "0 ACTIVOS ENCONTRADOS";
+        if (typeof lastSupabaseSyncError !== 'undefined' && lastSupabaseSyncError) {
+            counter.innerText = "BASE DE DATOS EN RECONEXIÓN";
+            grid.innerHTML = `
+                <div class="empty-deck-state font-mono" style="grid-column: 1 / -1; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 48px 24px; border: 1px dashed rgba(255, 179, 0, 0.45); border-radius: 12px; background: rgba(255, 179, 0, 0.04); color: var(--text-secondary); width: 100%; box-sizing: border-box; text-align: center; gap: 10px;">
+                    <i data-lucide="database-zap" style="width: 34px; height: 34px; color: #ffd700;"></i>
+                    <h4 style="font-size: 0.92rem; font-weight: bold; color: #ffd700; margin: 0;">SIN CONEXIÓN CON LA BASE DE DATOS EN LA NUBE</h4>
+                    <p style="font-size: 0.72rem; max-width: 520px; line-height: 1.5; margin: 0; color: #ebebf5;">No se pudo contactar al servidor de propiedades (Supabase podría estar temporalmente pausado o sin señal). Si eres administrador, verifica que el proyecto esté activo en Supabase y presiona reintentar.</p>
+                    <button type="button" onclick="syncSupabaseData(true).then(() => renderCatalogProperties())" style="margin-top: 6px; padding: 9px 18px; border-radius: 8px; border: 1px solid var(--cyan); background: rgba(0, 240, 255, 0.14); color: var(--cyan); font-family: var(--font-mono); font-size: 0.72rem; font-weight: bold; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
+                        <i data-lucide="refresh-cw" style="width: 14px; height: 14px;"></i> REINTENTAR CONEXIÓN
+                    </button>
+                </div>
+            `;
+            if (typeof lucide !== 'undefined') lucide.createIcons();
+        } else {
+            counter.innerText = "0 ACTIVOS ENCONTRADOS";
+        }
         return;
     }
 
@@ -10704,6 +10719,7 @@ async function executeAdminGoldAirdrop() {
 let isSyncingSupabase = false;
 let currentSyncPromise = null;
 let lastSupabaseSyncTime = 0;
+let lastSupabaseSyncError = false;
 
 /**
  * Sincroniza las propiedades e inventario desde el servidor Supabase a la aplicación local (Wrapper con throttling y reuso de promesas)
@@ -10716,7 +10732,7 @@ async function syncSupabaseData(force = false) {
     }
 
     const elapsed = Date.now() - lastSupabaseSyncTime;
-    if (!force && elapsed < 20000 && Object.values(PORTFOLIO_DATABASE).flat().length > 0) {
+    if (!force && !lastSupabaseSyncError && elapsed < 20000 && Object.values(PORTFOLIO_DATABASE).flat().length > 0) {
         console.log(`⚡ [SWR] Usando caché de red reciente (sincronizada hace ${Math.round(elapsed / 1000)}s).`);
         return;
     }
@@ -10852,11 +10868,13 @@ async function _syncSupabaseDataInternal() {
                 .select('id, title, category, type, price_usd, size_m2, rooms, bathrooms, parkings, photo_url, location_key, latitude, longitude, agent_id, sponsored');
 
             if (error) {
+                lastSupabaseSyncError = true;
                 console.error("Error al sincronizar propiedades desde Supabase:", error);
                 return;
             }
 
             if (remoteProperties) {
+                lastSupabaseSyncError = false;
                 const remoteIds = new Set(remoteProperties.map(p => p.id));
 
                 // Limpiar de agentUploadedProperties las propiedades que ya no están en Supabase
@@ -11025,12 +11043,14 @@ async function _syncSupabaseDataInternal() {
                 }
             }
         } catch (err) {
+            lastSupabaseSyncError = true;
             console.error("Fallo al descargar propiedades remota:", err);
         }
 
         // Sincronizar solicitudes de pago pendientes en tiempo real (no bloqueante)
         syncPendingPaymentRequests().catch(err => console.warn("Fallo al obtener solicitudes de pago pendientes:", err));
     } catch (err) {
+        lastSupabaseSyncError = true;
         console.error("Fallo crítico de conexión al sincronizar Supabase:", err);
     }
 }
