@@ -7306,16 +7306,10 @@ async function processB2bTransferPayment(event, isRetry = false) {
                 receiptDbValue = `storage://payment-receipts/${storagePath}`;
                 appendLog('Archivo resguardado en bóveda privada de comprobantes ✔️', 'var(--green)');
             } else {
-                const errText = (uploadErr.message || '').toLowerCase();
-                if (errText.includes('bucket not found') || errText.includes('not found')) {
-                    appendLog('Preparando respaldo cifrado del comprobante...', 'var(--orange)');
-                    receiptDbValue = await compressReceiptDataUrlIfImage(uploadedReceiptBase64);
-                } else {
-                    throw new Error(`No se pudo subir el archivo del comprobante al servidor (${uploadErr.message}).`);
-                }
+                throw new Error(`No se pudo subir el comprobante al almacenamiento privado (${uploadErr.message}). Reintenta sin duplicar.`);
             }
         } else {
-            receiptDbValue = await compressReceiptDataUrlIfImage(uploadedReceiptBase64);
+            throw new Error('Debes adjuntar el archivo original del comprobante para resguardarlo en el almacenamiento privado.');
         }
 
         // 2. Registrar solicitud en Supabase con validación de servidor e idempotencia (sin duplicar)
@@ -7891,7 +7885,9 @@ async function approvePendingPayment(reqId) {
         else if (planKey === 'premium') dbPlan = 'Premium';
         const cyclePeriod = months === 12 ? 'anual' : 'mensual';
 
-        // 1. Aprobar en servidor mediante RPC seguro (approve_payment_request) con fallback compatible
+        let serverApprovedPayload = null;
+
+        // 1. Aprobar en servidor mediante RPC seguro (approve_payment_request) con idempotencia estricta
         if (isSupabaseActive && supabaseClient) {
             try {
                 const rpcRes = await supabaseClient.rpc('approve_payment_request', {
@@ -7901,29 +7897,14 @@ async function approvePendingPayment(reqId) {
                 });
 
                 if (rpcRes.error) {
-                    const rpcMissing = rpcRes.error.code === 'PGRST202' || rpcRes.error.code === '42883' || /Could not find the function|function .* does not exist/i.test(rpcRes.error.message || '');
-                    if (!rpcMissing) {
-                        alert(`⚠️ El servidor rechazó la aprobación: ${rpcRes.error.message}`);
-                        return;
-                    }
-
-                    // Fallback si el script SQL aún no se ha ejecutado en Supabase
-                    await supabaseClient.from('payment_requests').update({ status: 'aprobado' }).eq('id', req.id);
-
-                    const updatePayload = {
-                        status: 'activo',
-                        billing_period: cyclePeriod
-                    };
-                    if (isSub) updatePayload.plan = dbPlan;
-
-                    const { error: profErr } = await supabaseClient
-                        .from('profiles')
-                        .update(updatePayload)
-                        .eq('id', req.clientId);
-
-                    if (profErr) {
-                        alert(`⚠️ Se marcó el pago como aprobado, pero faltan permisos de administrador en RLS para activar profiles (${profErr.message}). Ejecuta supabase_payment_security_hardening.sql en Supabase.`);
-                    }
+                    alert(`⚠️ El servidor rechazó la aprobación: ${rpcRes.error.message}`);
+                    return;
+                }
+                serverApprovedPayload = rpcRes.data || null;
+                if (serverApprovedPayload && serverApprovedPayload.already_processed) {
+                    alert(`ℹ️ La solicitud #${req.id} ya había sido aprobada previamente. Su vigencia original se mantuvo sin cambios.`);
+                    await syncPendingPaymentRequests();
+                    return;
                 }
             } catch (dbErr) {
                 console.error("Error al aprobar pago en Supabase:", dbErr);
@@ -7932,9 +7913,13 @@ async function approvePendingPayment(reqId) {
             }
         }
 
+        const effectiveStartIso = (serverApprovedPayload && serverApprovedPayload.subscription_started_at) || nowIso;
+        const effectiveExpiresIso = (serverApprovedPayload && serverApprovedPayload.subscription_expires_at) || expiresIso;
+        const effectiveReviewedIso = (serverApprovedPayload && serverApprovedPayload.reviewed_at) || nowIso;
+
         // 2. Actualizar registro local (sin borrar historial)
         req.status = 'aprobado';
-        req.reviewedAt = nowIso;
+        req.reviewedAt = effectiveReviewedIso;
         savePendingPaymentsLocally();
 
         // 3. Actualizar balance de ingresos SaaS del admin
@@ -7945,9 +7930,9 @@ async function approvePendingPayment(reqId) {
         if (client) {
             client.status = 'Activo';
             client.billing_period = cyclePeriod;
-            client.subscription_started_at = nowIso;
-            client.subscription_expires_at = expiresIso;
-            client.last_payment_approved_at = nowIso;
+            client.subscription_started_at = effectiveStartIso;
+            client.subscription_expires_at = effectiveExpiresIso;
+            client.last_payment_approved_at = effectiveReviewedIso;
             if (isSub) {
                 client.plan = dbPlan;
 

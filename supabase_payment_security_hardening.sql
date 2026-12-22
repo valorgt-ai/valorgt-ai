@@ -4,10 +4,13 @@
 -- Protege:
 -- 1. Comprobantes en bucket privado 'payment-receipts' (solo dueño y admin).
 -- 2. Datos personales en 'profiles' y 'payment_requests' con RLS estricto.
--- 3. Directorio público mínimo sin PII (get_public_agent_directory) para el catálogo.
+-- 3. Directorio público mínimo (get_public_agent_directory) solo con agentes
+--    comerciales activos autorizados (sin PII, inversionistas ni propietarios).
 -- 4. Validación de importes oficiales en el servidor (Pro Q235/$30, Premium Q505/$65, Anual -15%).
--- 5. Bloqueo de auto-activación desde el cliente: solo el admin activa membresías.
--- 6. Registro de vigencia (subscription_started_at, subscription_expires_at) y confirmación.
+-- 5. Triggers SECURITY INVOKER (sin bypass por current_user = 'postgres') que
+--    impiden a cuentas estándar alterar rol, plan, estado, saldo o vigencia.
+-- 6. Verificación de titularidad y existencia real del comprobante en storage.objects.
+-- 7. Aprobación estrictamente idempotente: una segunda aprobación jamás altera la vigencia.
 -- ============================================================================
 
 -- 1. EXTENSIÓN DE COLUMNAS E ÍNDICES (IDEMPOTENTE)
@@ -233,15 +236,24 @@ ON public.payment_requests FOR DELETE
 TO authenticated
 USING (public.is_valorgt_admin());
 
--- TRIGGER DE VALIDACIÓN DE IMPORTES OFICIALES EN PAYMENT_REQUESTS
+-- TRIGGER DE INTEGRIDAD EN PAYMENT_REQUESTS (SECURITY INVOKER + VERIFICACIÓN DE STORAGE)
 CREATE OR REPLACE FUNCTION public.enforce_payment_request_integrity()
 RETURNS trigger
 LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public
+SECURITY INVOKER
+SET search_path = public, storage
 AS $$
 DECLARE
+    v_uid uuid := (SELECT auth.uid());
+    v_is_admin boolean := public.is_valorgt_admin();
+    v_is_db_admin boolean := (current_user IN ('postgres', 'service_role', 'supabase_admin') AND v_uid IS NULL);
+    v_is_trusted_rpc boolean := (
+        current_user IN ('postgres', 'service_role', 'supabase_admin')
+        AND current_setting('valorgt.trusted_payment_rpc', true) = '1'
+    );
     v_price record;
+    v_clean_path text;
+    v_receipt_exists boolean;
 BEGIN
     IF TG_OP = 'INSERT' THEN
         SELECT * INTO v_price
@@ -252,21 +264,59 @@ BEGIN
         NEW.total_gtq := v_price.total_gtq;
         NEW.total_usd := v_price.total_usd;
 
-        IF NOT public.is_valorgt_admin() THEN
-            NEW.client_id := (SELECT auth.uid());
+        IF NOT (v_is_admin OR v_is_db_admin) THEN
+            IF v_uid IS NULL THEN
+                RAISE EXCEPTION 'Debes iniciar sesión para registrar una solicitud de pago.';
+            END IF;
+
+            NEW.client_id := v_uid;
             NEW.status := 'pendiente';
             NEW.reviewed_at := NULL;
             NEW.reviewed_by := NULL;
             NEW.admin_notes := NULL;
+
+            v_clean_path := trim(coalesce(NEW.receipt_path, ''));
+            IF v_clean_path = '' OR left(v_clean_path, 1) = '/' OR position('..' in v_clean_path) > 0 THEN
+                RAISE EXCEPTION 'Ruta de comprobante inválida.';
+            END IF;
+
+            IF (storage.foldername(v_clean_path))[1] IS DISTINCT FROM v_uid::text THEN
+                RAISE EXCEPTION 'El comprobante debe pertenecer exclusivamente a la carpeta privada del titular.';
+            END IF;
+
+            SELECT EXISTS (
+                SELECT 1
+                  FROM storage.objects o
+                 WHERE o.bucket_id = 'payment-receipts'
+                   AND o.name = v_clean_path
+                   AND (storage.foldername(o.name))[1] = v_uid::text
+                   AND (o.owner = v_uid OR o.owner_id = v_uid::text)
+            ) INTO v_receipt_exists;
+
+            IF NOT v_receipt_exists THEN
+                RAISE EXCEPTION 'El comprobante no existe en el almacenamiento privado (payment-receipts) o no pertenece al titular.';
+            END IF;
+
+            NEW.receipt_path := v_clean_path;
+            NEW.receipt := 'storage://payment-receipts/' || v_clean_path;
         END IF;
 
         IF NEW."timestamp" IS NULL THEN
             NEW."timestamp" := now();
         END IF;
-    ELSIF TG_OP = 'UPDATE' THEN
-        IF NOT public.is_valorgt_admin() AND current_user <> 'postgres' THEN
+        RETURN NEW;
+    END IF;
+
+    IF TG_OP = 'UPDATE' THEN
+        IF NOT (v_is_admin OR v_is_db_admin OR v_is_trusted_rpc) THEN
             RAISE EXCEPTION 'Solo un administrador autorizado puede modificar solicitudes de pago.';
         END IF;
+
+        IF NOT v_is_db_admin AND lower(coalesce(OLD.status, '')) <> 'pendiente' THEN
+            RAISE EXCEPTION 'La solicitud % ya fue procesada (estado: %) y es inmutable.', OLD.id, OLD.status;
+        END IF;
+
+        RETURN NEW;
     END IF;
 
     RETURN NEW;
@@ -281,7 +331,7 @@ CREATE TRIGGER trg_enforce_payment_request_integrity
 
 REVOKE ALL ON FUNCTION public.enforce_payment_request_integrity() FROM PUBLIC, anon, authenticated;
 
--- 6. RLS ESTRICTO Y BLOQUEO DE AUTO-ACTIVACIÓN EN PUBLIC.PROFILES
+-- 6. RLS ESTRICTO Y PROTECCIÓN REAL DE PERFILES (SECURITY INVOKER — SIN BYPASS)
 ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
 
 DO $$
@@ -326,19 +376,30 @@ ON public.profiles FOR DELETE
 TO authenticated
 USING (public.is_valorgt_admin());
 
--- TRIGGER QUE IMPIDE AUTO-ACTIVACIÓN O ESCALACIÓN DE PLAN DESDE EL CLIENTE
 CREATE OR REPLACE FUNCTION public.protect_profile_membership()
 RETURNS trigger
 LANGUAGE plpgsql
-SECURITY DEFINER
+SECURITY INVOKER
 SET search_path = public
 AS $$
+DECLARE
+    v_uid uuid := (SELECT auth.uid());
+    v_is_admin boolean := public.is_valorgt_admin();
+    v_is_db_admin boolean := (current_user IN ('postgres', 'service_role', 'supabase_admin') AND v_uid IS NULL);
 BEGIN
-    IF public.is_valorgt_admin() OR current_user = 'postgres' THEN
+    IF v_is_admin OR v_is_db_admin THEN
         RETURN NEW;
     END IF;
 
+    IF v_uid IS NULL THEN
+        RAISE EXCEPTION 'Autenticación requerida para crear o modificar perfiles.';
+    END IF;
+
     IF TG_OP = 'INSERT' THEN
+        IF NEW.id <> v_uid THEN
+            RAISE EXCEPTION 'No puedes crear un perfil para otro usuario.';
+        END IF;
+
         IF lower(coalesce(NEW.role, 'agente')) = 'propietario' THEN
             NEW.role := 'propietario';
             NEW.plan := 'Propietario';
@@ -347,9 +408,14 @@ BEGIN
             IF lower(coalesce(NEW.role, 'agente')) NOT IN ('agente', 'inversionista') THEN
                 NEW.role := 'agente';
             END IF;
+            IF lower(coalesce(NEW.plan, 'pro')) NOT IN ('pro', 'premium', 'vip', 'basico', 'básico') THEN
+                NEW.plan := 'Pro';
+            END IF;
             NEW.status := 'pendiente';
         END IF;
+
         NEW.usdt_balance := 0;
+        NEW.is_founder_premium := false;
         NEW.subscription_started_at := NULL;
         NEW.subscription_expires_at := NULL;
         NEW.last_payment_approved_at := NULL;
@@ -357,14 +423,22 @@ BEGIN
     END IF;
 
     IF TG_OP = 'UPDATE' THEN
-        NEW.status := OLD.status;
-        NEW.plan := OLD.plan;
-        NEW.role := OLD.role;
-        NEW.usdt_balance := OLD.usdt_balance;
-        NEW.is_founder_premium := OLD.is_founder_premium;
-        NEW.subscription_started_at := OLD.subscription_started_at;
-        NEW.subscription_expires_at := OLD.subscription_expires_at;
-        NEW.last_payment_approved_at := OLD.last_payment_approved_at;
+        IF OLD.id <> v_uid OR NEW.id <> OLD.id THEN
+            RAISE EXCEPTION 'No tienes permisos para modificar este perfil.';
+        END IF;
+
+        IF NEW.role IS DISTINCT FROM OLD.role
+           OR NEW.plan IS DISTINCT FROM OLD.plan
+           OR NEW.status IS DISTINCT FROM OLD.status
+           OR NEW.usdt_balance IS DISTINCT FROM OLD.usdt_balance
+           OR NEW.is_founder_premium IS DISTINCT FROM OLD.is_founder_premium
+           OR NEW.subscription_started_at IS DISTINCT FROM OLD.subscription_started_at
+           OR NEW.subscription_expires_at IS DISTINCT FROM OLD.subscription_expires_at
+           OR NEW.last_payment_approved_at IS DISTINCT FROM OLD.last_payment_approved_at
+        THEN
+            RAISE EXCEPTION 'Operación no autorizada: una cuenta estándar no puede modificar rol, plan, estado, saldo ni vigencia de membresía.';
+        END IF;
+
         RETURN NEW;
     END IF;
 
@@ -380,7 +454,7 @@ CREATE TRIGGER trg_protect_profile_membership
 
 REVOKE ALL ON FUNCTION public.protect_profile_membership() FROM PUBLIC, anon, authenticated;
 
--- Eliminar vista legacy si existiera y exponer solo un directorio mínimo sin PII para el catálogo público
+-- Directorio público mínimo: expone ÚNICAMENTE agentes comerciales activos autorizados (sin PII)
 DROP VIEW IF EXISTS public.public_agent_profiles;
 
 CREATE OR REPLACE FUNCTION public.get_public_agent_directory()
@@ -396,15 +470,16 @@ STABLE
 SECURITY DEFINER
 SET search_path = public
 AS $$
-    SELECT p.id, p.name, p.company, p.role, p.status
+    SELECT p.id, p.name, p.company, 'agente'::text AS role, 'activo'::text AS status
     FROM public.profiles p
-    WHERE lower(coalesce(p.status, '')) = 'activo';
+    WHERE lower(coalesce(p.role, '')) = 'agente'
+      AND lower(coalesce(p.status, '')) = 'activo';
 $$;
 
 REVOKE ALL ON FUNCTION public.get_public_agent_directory() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.get_public_agent_directory() TO anon, authenticated;
 
--- 7. RPC IDEMPOTENTE DE ENVÍO DE COMPROBANTE (CON VALIDACIÓN DE PRECIO EN SERVIDOR)
+-- 7. RPC IDEMPOTENTE DE ENVÍO DE COMPROBANTE (VALIDA TITULARIDAD, STORAGE PRIVADO Y PRECIO)
 CREATE OR REPLACE FUNCTION public.submit_payment_request(
     p_request_id text,
     p_plan_key text,
@@ -419,7 +494,7 @@ CREATE OR REPLACE FUNCTION public.submit_payment_request(
 RETURNS public.payment_requests
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, storage
 AS $$
 DECLARE
     v_uid uuid := (SELECT auth.uid());
@@ -427,18 +502,45 @@ DECLARE
     v_price record;
     v_existing public.payment_requests;
     v_result public.payment_requests;
+    v_clean_path text;
+    v_canonical_receipt text;
+    v_receipt_exists boolean;
 BEGIN
     IF v_uid IS NULL THEN
         RAISE EXCEPTION 'Debes iniciar sesión para enviar un comprobante de pago.';
     END IF;
 
     IF coalesce(trim(p_request_id), '') = '' THEN
-        RAISE EXCEPTION 'Se requiere un identificador único de solicitud (idempotency key).';
+        RAISE EXCEPTION 'Se requiere un identificador único de solicitud.';
     END IF;
 
-    IF coalesce(trim(p_receipt), '') = '' AND coalesce(trim(p_receipt_path), '') = '' THEN
-        RAISE EXCEPTION 'Debes adjuntar el comprobante de transferencia bancaria.';
+    v_clean_path := trim(coalesce(p_receipt_path, ''));
+    IF v_clean_path = '' AND coalesce(p_receipt, '') LIKE 'storage://payment-receipts/%' THEN
+        v_clean_path := substr(p_receipt, length('storage://payment-receipts/') + 1);
     END IF;
+
+    IF v_clean_path = '' OR left(v_clean_path, 1) = '/' OR position('..' in v_clean_path) > 0 THEN
+        RAISE EXCEPTION 'Debes subir el comprobante al almacenamiento privado antes de registrar la solicitud.';
+    END IF;
+
+    IF (storage.foldername(v_clean_path))[1] IS DISTINCT FROM v_uid::text THEN
+        RAISE EXCEPTION 'Acceso denegado: el comprobante no pertenece al usuario titular autenticado.';
+    END IF;
+
+    SELECT EXISTS (
+        SELECT 1
+          FROM storage.objects o
+         WHERE o.bucket_id = 'payment-receipts'
+           AND o.name = v_clean_path
+           AND (storage.foldername(o.name))[1] = v_uid::text
+           AND (o.owner = v_uid OR o.owner_id = v_uid::text)
+    ) INTO v_receipt_exists;
+
+    IF NOT v_receipt_exists THEN
+        RAISE EXCEPTION 'El archivo del comprobante no existe en el bucket privado payment-receipts o no pertenece al titular.';
+    END IF;
+
+    v_canonical_receipt := 'storage://payment-receipts/' || v_clean_path;
 
     SELECT id, name, email INTO v_profile
       FROM public.profiles
@@ -449,15 +551,18 @@ BEGIN
 
     SELECT * INTO v_existing
       FROM public.payment_requests
-     WHERE id = p_request_id;
+     WHERE id = p_request_id
+     FOR UPDATE;
 
     IF FOUND THEN
-        IF v_existing.client_id <> v_uid THEN
+        IF v_existing.client_id IS DISTINCT FROM v_uid THEN
             RAISE EXCEPTION 'El código de transacción pertenece a otro usuario.';
         END IF;
-        IF lower(v_existing.status) <> 'pendiente' THEN
+        IF lower(coalesce(v_existing.status, '')) <> 'pendiente' THEN
             RETURN v_existing;
         END IF;
+
+        PERFORM set_config('valorgt.trusted_payment_rpc', '1', true);
 
         UPDATE public.payment_requests
            SET concept = coalesce(nullif(trim(p_concept), ''), v_existing.concept),
@@ -465,13 +570,15 @@ BEGIN
                months = v_price.safe_months,
                total_gtq = v_price.total_gtq,
                total_usd = v_price.total_usd,
-               receipt = p_receipt,
-               receipt_path = coalesce(p_receipt_path, v_existing.receipt_path),
-               bank_reference = coalesce(p_bank_reference, v_existing.bank_reference),
+               receipt = v_canonical_receipt,
+               receipt_path = v_clean_path,
+               bank_reference = coalesce(nullif(trim(p_bank_reference), ''), v_existing.bank_reference),
                currency = coalesce(nullif(trim(p_currency), ''), 'GTQ'),
                promo_code = p_promo_code,
                "timestamp" = now()
          WHERE id = p_request_id
+           AND client_id = v_uid
+           AND lower(status) = 'pendiente'
          RETURNING * INTO v_result;
 
         RETURN v_result;
@@ -504,9 +611,9 @@ BEGIN
         v_price.safe_months,
         v_price.total_usd,
         v_price.total_gtq,
-        p_receipt,
-        p_receipt_path,
-        p_bank_reference,
+        v_canonical_receipt,
+        v_clean_path,
+        nullif(trim(p_bank_reference), ''),
         coalesce(nullif(trim(p_currency), ''), 'GTQ'),
         p_promo_code,
         'pendiente',
@@ -521,7 +628,7 @@ $$;
 REVOKE ALL ON FUNCTION public.submit_payment_request(text, text, integer, text, text, text, text, text, text) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.submit_payment_request(text, text, integer, text, text, text, text, text, text) TO authenticated;
 
--- 8. RPC DE APROBACIÓN / RECHAZO EXCLUSIVA PARA ADMINISTRADORES
+-- 8. RPC DE APROBACIÓN / RECHAZO ESTRICTAMENTE IDEMPOTENTE (SOLO ADMINISTRADORES)
 CREATE OR REPLACE FUNCTION public.approve_payment_request(
     p_request_id text,
     p_approve boolean DEFAULT true,
@@ -530,14 +637,16 @@ CREATE OR REPLACE FUNCTION public.approve_payment_request(
 RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = public
+SET search_path = public, storage
 AS $$
 DECLARE
     v_req public.payment_requests;
+    v_profile record;
     v_now timestamptz := now();
     v_expires timestamptz;
     v_plan_label text;
     v_cycle text;
+    v_receipt_exists boolean;
 BEGIN
     IF NOT public.is_valorgt_admin() THEN
         RAISE EXCEPTION 'Acceso denegado: solo un administrador de ValorGT puede aprobar o rechazar pagos.';
@@ -552,6 +661,32 @@ BEGIN
         RAISE EXCEPTION 'Solicitud de pago % no encontrada.', p_request_id;
     END IF;
 
+    IF lower(coalesce(v_req.status, '')) = 'aprobado' THEN
+        IF NOT p_approve THEN
+            RAISE EXCEPTION 'La solicitud % ya fue aprobada previamente y no puede rechazarse.', p_request_id;
+        END IF;
+
+        SELECT plan, billing_period, subscription_started_at, subscription_expires_at
+          INTO v_profile
+          FROM public.profiles
+         WHERE id = v_req.client_id;
+
+        RETURN jsonb_build_object(
+            'id', p_request_id,
+            'status', 'aprobado',
+            'already_processed', true,
+            'plan', v_profile.plan,
+            'billing_period', v_profile.billing_period,
+            'subscription_started_at', v_profile.subscription_started_at,
+            'subscription_expires_at', v_profile.subscription_expires_at,
+            'reviewed_at', v_req.reviewed_at
+        );
+    END IF;
+
+    IF lower(coalesce(v_req.status, '')) <> 'pendiente' THEN
+        RAISE EXCEPTION 'La solicitud % ya fue procesada (estado: %) y no puede volver a modificarse.', p_request_id, v_req.status;
+    END IF;
+
     IF NOT p_approve THEN
         UPDATE public.payment_requests
            SET status = 'rechazado',
@@ -563,8 +698,23 @@ BEGIN
         RETURN jsonb_build_object(
             'id', p_request_id,
             'status', 'rechazado',
+            'already_processed', false,
             'reviewed_at', v_now
         );
+    END IF;
+
+    IF coalesce(trim(v_req.receipt_path), '') <> '' THEN
+        SELECT EXISTS (
+            SELECT 1
+              FROM storage.objects o
+             WHERE o.bucket_id = 'payment-receipts'
+               AND o.name = v_req.receipt_path
+               AND (storage.foldername(o.name))[1] = v_req.client_id::text
+        ) INTO v_receipt_exists;
+
+        IF NOT v_receipt_exists THEN
+            RAISE EXCEPTION 'No se puede aprobar %: el comprobante privado del titular no existe en payment-receipts.', p_request_id;
+        END IF;
     END IF;
 
     v_expires := v_now + make_interval(months => greatest(coalesce(v_req.months, 1), 1));
@@ -596,6 +746,7 @@ BEGIN
     RETURN jsonb_build_object(
         'id', p_request_id,
         'status', 'aprobado',
+        'already_processed', false,
         'plan', v_plan_label,
         'billing_period', v_cycle,
         'subscription_started_at', v_now,
