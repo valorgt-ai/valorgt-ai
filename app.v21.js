@@ -200,8 +200,6 @@ if (savedB2bClient) {
                 loggedInB2bClient.role = 'inversionista';
                 loggedInB2bClient.isFounderPremium = true;
                 loggedInB2bClient.is_founder_premium = true;
-            } else if (roleLower === 'inversionista') {
-                loggedInB2bClient.plan = 'Premium';
             } else if (emailLower === 'ana@estevezinmobiliaria.com' || emailLower === 'ana@gmail.com') {
                 loggedInB2bClient.plan = 'VIP';
                 loggedInB2bClient.role = 'agente';
@@ -8233,16 +8231,6 @@ async function authenticateCommercialAgent(event) {
                     profile.role = 'inversionista';
                     profile.isFounderPremium = true;
                     profile.is_founder_premium = true;
-                } else if (roleLower === 'inversionista') {
-                    profile.plan = 'Premium';
-                    profile.role = 'inversionista';
-
-                    // Auto-healing update on login using authenticated user RLS bypass
-                    if (isSupabaseActive && supabaseClient && profileData.plan !== 'Premium') {
-                        supabaseClient.from('profiles').update({ plan: 'Premium' }).eq('id', profile.id)
-                            .then(() => console.log("⚡ [Auto-Heal] Corrected investor plan in database to Premium"))
-                            .catch(err => console.warn("⚠️ [Auto-Heal] Failed to correct investor plan in database:", err));
-                    }
                 } else if (emailLower === 'ana@estevezinmobiliaria.com' || emailLower === 'ana@gmail.com') {
                     profile.plan = 'VIP';
                     profile.role = 'agente';
@@ -11366,9 +11354,7 @@ async function _syncSupabaseDataInternal() {
                                 if (latestProfile.name) {
                                     loggedInB2bClient.name = latestProfile.name;
                                 }
-                                if (roleLower === 'inversionista') {
-                                    dbPlan = 'Premium';
-                                } else if (emailLower === 'ana@estevezinmobiliaria.com' || emailLower === 'ana@gmail.com') {
+                                if (emailLower === 'ana@estevezinmobiliaria.com' || emailLower === 'ana@gmail.com') {
                                     dbPlan = 'VIP';
                                     dbRole = 'agente';
                                 } else if (emailLower === 'sofia@alianzagt.com') {

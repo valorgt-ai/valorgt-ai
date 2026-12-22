@@ -35,6 +35,12 @@ CREATE INDEX IF NOT EXISTS idx_payment_requests_reviewed_by
     ON public.payment_requests (reviewed_by)
     WHERE reviewed_by IS NOT NULL;
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_payment_requests_receipt_path_active
+    ON public.payment_requests (receipt_path)
+    WHERE receipt_path IS NOT NULL
+      AND trim(receipt_path) <> ''
+      AND lower(coalesce(status, '')) <> 'rechazado';
+
 -- 2. HELPER DE ADMINISTRADOR VALORGT (SECURITY DEFINER + SEARCH_PATH FIJO)
 CREATE OR REPLACE FUNCTION public.is_valorgt_admin()
 RETURNS boolean
@@ -163,16 +169,36 @@ WITH CHECK (
     AND (storage.foldername(name))[1] = (SELECT auth.uid())::text
 );
 
+CREATE OR REPLACE FUNCTION public.is_receipt_locked(p_path text)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+    SELECT EXISTS (
+        SELECT 1
+          FROM public.payment_requests pr
+         WHERE pr.receipt_path = p_path
+           AND lower(coalesce(pr.status, '')) = 'aprobado'
+    );
+$$;
+
+REVOKE ALL ON FUNCTION public.is_receipt_locked(text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.is_receipt_locked(text) TO authenticated, service_role;
+
 CREATE POLICY "payment_receipts_owner_update"
 ON storage.objects FOR UPDATE
 TO authenticated
 USING (
     bucket_id = 'payment-receipts'
     AND (storage.foldername(name))[1] = (SELECT auth.uid())::text
+    AND NOT public.is_receipt_locked(name)
 )
 WITH CHECK (
     bucket_id = 'payment-receipts'
     AND (storage.foldername(name))[1] = (SELECT auth.uid())::text
+    AND NOT public.is_receipt_locked(name)
 );
 
 CREATE POLICY "payment_receipts_owner_or_admin_select"
@@ -295,6 +321,16 @@ BEGIN
 
             IF NOT v_receipt_exists THEN
                 RAISE EXCEPTION 'El comprobante no existe en el almacenamiento privado (payment-receipts) o no pertenece al titular.';
+            END IF;
+
+            IF EXISTS (
+                SELECT 1
+                  FROM public.payment_requests pr
+                 WHERE pr.receipt_path = v_clean_path
+                   AND pr.id IS DISTINCT FROM NEW.id
+                   AND lower(coalesce(pr.status, '')) <> 'rechazado'
+            ) THEN
+                RAISE EXCEPTION 'Este comprobante ya fue utilizado en otra solicitud de pago y no puede reutilizarse.';
             END IF;
 
             NEW.receipt_path := v_clean_path;
@@ -540,6 +576,16 @@ BEGIN
         RAISE EXCEPTION 'El archivo del comprobante no existe en el bucket privado payment-receipts o no pertenece al titular.';
     END IF;
 
+    IF EXISTS (
+        SELECT 1
+          FROM public.payment_requests pr
+         WHERE pr.receipt_path = v_clean_path
+           AND pr.id IS DISTINCT FROM p_request_id
+           AND lower(coalesce(pr.status, '')) <> 'rechazado'
+    ) THEN
+        RAISE EXCEPTION 'Este comprobante ya fue utilizado para acreditar otro pago y no puede reutilizarse.';
+    END IF;
+
     v_canonical_receipt := 'storage://payment-receipts/' || v_clean_path;
 
     SELECT id, name, email INTO v_profile
@@ -715,15 +761,41 @@ BEGIN
         IF NOT v_receipt_exists THEN
             RAISE EXCEPTION 'No se puede aprobar %: el comprobante privado del titular no existe en payment-receipts.', p_request_id;
         END IF;
+
+        IF EXISTS (
+            SELECT 1
+              FROM public.payment_requests pr
+             WHERE pr.receipt_path = v_req.receipt_path
+               AND pr.id IS DISTINCT FROM p_request_id
+               AND lower(coalesce(pr.status, '')) = 'aprobado'
+        ) THEN
+            RAISE EXCEPTION 'No se puede aprobar %: este comprobante ya fue acreditado en otra transacción aprobada.', p_request_id;
+        END IF;
     END IF;
 
-    v_expires := v_now + make_interval(months => greatest(coalesce(v_req.months, 1), 1));
     v_cycle := CASE WHEN coalesce(v_req.months, 1) >= 12 THEN 'anual' ELSE 'mensual' END;
     v_plan_label := CASE lower(coalesce(v_req.plan_key, 'pro'))
         WHEN 'premium' THEN 'Premium'
         WHEN 'vip' THEN 'VIP'
         ELSE 'Pro'
     END;
+
+    SELECT status, subscription_started_at, subscription_expires_at
+      INTO v_profile
+      FROM public.profiles
+     WHERE id = v_req.client_id
+     FOR UPDATE;
+
+    IF lower(coalesce(v_profile.status, '')) = 'activo'
+       AND v_profile.subscription_expires_at IS NOT NULL
+       AND v_profile.subscription_expires_at > v_now
+    THEN
+        v_expires := v_profile.subscription_expires_at + make_interval(months => greatest(coalesce(v_req.months, 1), 1));
+        v_profile.subscription_started_at := coalesce(v_profile.subscription_started_at, v_now);
+    ELSE
+        v_expires := v_now + make_interval(months => greatest(coalesce(v_req.months, 1), 1));
+        v_profile.subscription_started_at := v_now;
+    END IF;
 
     UPDATE public.payment_requests
        SET status = 'aprobado',
@@ -737,7 +809,7 @@ BEGIN
            SET status = 'activo',
                plan = v_plan_label,
                billing_period = v_cycle,
-               subscription_started_at = v_now,
+               subscription_started_at = v_profile.subscription_started_at,
                subscription_expires_at = v_expires,
                last_payment_approved_at = v_now
          WHERE id = v_req.client_id;
@@ -749,7 +821,7 @@ BEGIN
         'already_processed', false,
         'plan', v_plan_label,
         'billing_period', v_cycle,
-        'subscription_started_at', v_now,
+        'subscription_started_at', v_profile.subscription_started_at,
         'subscription_expires_at', v_expires,
         'reviewed_at', v_now
     );

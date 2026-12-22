@@ -5663,10 +5663,19 @@
         </div>
     </div>
 
+    <!-- MODAL LIGHTBOX DE COMPROBANTE BANCARIO (PANEL ADMIN) -->
+    <div id="admin-receipt-lightbox" class="lightbox-modal hidden" onclick="if(event.target === this || event.target.classList.contains('lightbox-close')) closeReceiptLightbox();" style="z-index: 10050;">
+        <button class="lightbox-close" onclick="closeReceiptLightbox()" aria-label="Cerrar visor de comprobante">&times;</button>
+        <div class="lightbox-content" style="display: flex; flex-direction: column; align-items: center; gap: 12px; max-width: 92vw; max-height: 90vh; background: rgba(10, 14, 22, 0.96); border: 1px solid rgba(0, 240, 255, 0.4); border-radius: 12px; padding: 18px;">
+            <div id="receipt-lightbox-title" class="font-mono" style="color: var(--cyan); font-size: 0.85rem; font-weight: 700; text-align: center;">Comprobante Bancario</div>
+            <img id="receipt-lightbox-img" src="" alt="Comprobante de transferencia bancaria" style="max-width: 86vw; max-height: 75vh; object-fit: contain; border-radius: 8px; border: 1px solid rgba(255,255,255,0.14);">
+        </div>
+    </div>
+
     <script src="mockData.js?v=12.0"></script>
     <script src="charts.js?v=12.0"></script>
     <script src="map.js?v=13.0"></script>
-    <script src="app.v21.js?v=23.2"></script>
+    <script src="app.v21.js?v=23.3"></script>
     <script>
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', function() {
