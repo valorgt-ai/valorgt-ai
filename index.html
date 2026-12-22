@@ -2591,8 +2591,11 @@
                             }
                         </style>
 
+                        <!-- Barra de saldos estrictamente segregados (real vs custodiado vs simulado) -->
+                        <div id="saas-xaut-buckets-breakdown" class="font-mono" style="margin-top: 12px; margin-bottom: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 0.7rem; line-height: 1.35;"></div>
+
                         <!-- GRILLA DE 3 COLUMNAS: ESTRUCTURA VERTICAL DE PORTAFOLIO DE ORO -->
-                        <div class="gold-wallet-grid" style="margin-top: 15px; margin-bottom: 20px; width: 100%;">
+                        <div class="gold-wallet-grid" style="margin-top: 8px; margin-bottom: 20px; width: 100%;">
                             
                             <!-- COLUMNA 1: BALANCE Y RETIROS BANCARIOS -->
                             <div style="display: flex; flex-direction: column; gap: 20px; height: 100%;">
@@ -2602,7 +2605,7 @@
                                         <i data-lucide="coins" style="color: #ffd700;"></i>
                                     </div>
                                     <div class="kpi-content">
-                                        <span class="kpi-label-text" style="color: var(--text-secondary);">Balance de Crédito Indexado XAUt</span>
+                                        <span class="kpi-label-text" style="color: var(--text-secondary);">Saldo Real XAUt</span>
                                         <span class="kpi-value-text" id="saas-usdt-balance-card" style="color: #fff; text-shadow: 0 0 15px rgba(255, 215, 0, 0.5);">0.0000 XAUt</span>
                                         <span class="kpi-sub-text" id="saas-xaut-asset-mode-badge" style="color: #ffd700;">📒 CRÉDITO CONTABLE INTERNO (INDEXADO A XAUt)</span>
                                     </div>
@@ -2616,7 +2619,7 @@
                                         <h2 style="color: #ffd700 !important;">Retiro Bancario de Oro Digital (XAUt)</h2>
                                     </div>
                                     <div class="commercial-section-body font-mono" style="flex: 1; display: flex; flex-direction: column;">
-                                        <p style="font-size: 0.65rem; color: var(--text-muted); line-height: 1.4; margin-bottom: 8px;">Retira saldo XAUt directamente a tu cuenta bancaria nacional en Quetzales. Se aplica una comisión de red de **4%**.</p>
+                                        <p style="font-size: 0.65rem; color: var(--text-muted); line-height: 1.4; margin-bottom: 8px;">Retira saldo XAUt directamente a tu cuenta bancaria nacional en Quetzales. Se aplica una comisión de red de <strong>4%</strong>.</p>
                                         
                                         <form id="b2b-withdrawal-form" class="commercial-form" onsubmit="executeB2bWithdrawal(event)" style="flex: 1; display: flex; flex-direction: column;">
                                             <div style="display: flex; flex-direction: column; gap: 8px;">
@@ -2647,8 +2650,17 @@
                                                 </div>
                                             </div>
                                             
+                                            <!-- Estado de cotización verificada en servidor -->
+                                            <div id="withdrawal-rate-status-banner" class="font-mono" style="margin-top: 10px; padding: 8px 10px; border-radius: 6px; font-size: 0.66rem; line-height: 1.4; background: rgba(0, 210, 255, 0.08); border: 1px solid rgba(0, 210, 255, 0.3); color: #cdefff;">
+                                                Sincronizando cotización oficial verificada del servidor...
+                                            </div>
+
                                             <!-- Desglose de conversión reactiva -->
-                                            <div class="withdrawal-summary font-mono" style="margin-top: 12px; padding: 10px; background: rgba(255,215,0,0.03); border: 1px dashed rgba(255,215,0,0.2); border-radius: 6px; font-size: 0.68rem; display: flex; flex-direction: column; gap: 5px;">
+                                            <div class="withdrawal-summary font-mono" style="margin-top: 10px; padding: 10px; background: rgba(255,215,0,0.03); border: 1px dashed rgba(255,215,0,0.2); border-radius: 6px; font-size: 0.68rem; display: flex; flex-direction: column; gap: 5px;">
+                                                <div style="display: flex; justify-content: space-between; color: var(--text-muted);">
+                                                    <span>Cotización Oficial Servidor:</span>
+                                                    <span id="withdrawal-applied-rate" style="color: var(--cyan);">Verificando...</span>
+                                                </div>
                                                 <div style="display: flex; justify-content: space-between; color: var(--text-muted);">
                                                     <span>Equivalente Bruto (GTQ):</span>
                                                     <span id="withdrawal-gross-gtq" style="color: #fff;">Q0.00</span>
@@ -2663,7 +2675,7 @@
                                                 </div>
                                             </div>
                                             
-                                            <button type="submit" class="btn-commercial btn-commercial-gold" style="width: 100%; border: none; padding: 10px 16px; font-size: 0.85rem; border-radius: 6px; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: auto; transition: all 0.3s; text-shadow: none;">
+                                            <button type="submit" id="btn-submit-withdrawal" class="btn-commercial btn-commercial-gold" style="width: 100%; border: none; padding: 10px 16px; font-size: 0.85rem; border-radius: 6px; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: auto; transition: all 0.3s; text-shadow: none;">
                                                 <i data-lucide="send" style="width: 14px; height: 14px;"></i> EFECTUAR SOLICITUD DE RETIRO
                                             </button>
                                         </form>
@@ -5675,7 +5687,7 @@
     <script src="mockData.js?v=12.0"></script>
     <script src="charts.js?v=12.0"></script>
     <script src="map.js?v=13.0"></script>
-    <script src="app.v21.js?v=23.4"></script>
+    <script src="app.v21.js?v=23.5"></script>
     <script>
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', function() {

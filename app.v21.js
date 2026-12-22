@@ -5203,23 +5203,54 @@ function updateSaasMetricsHUD() {
         const isPending = loggedInB2bClient.status && (loggedInB2bClient.status.toLowerCase() === 'pendiente');
         const usdtCard = document.getElementById('saas-usdt-balance-card');
         if (usdtCard) {
-            usdtCard.innerText = `${loggedInB2bClient.usdtBalance.toFixed(4)} XAUt`;
+            const realBal = (typeof walletSegregatedBalances !== 'undefined' && walletSegregatedBalances.loaded)
+                ? walletSegregatedBalances.balance_xaut
+                : (loggedInB2bClient.usdtBalance || 0);
+            usdtCard.innerText = `${Number(realBal || 0).toFixed(4)} XAUt`;
         }
 
-        // Actualizar tarjeta de cotización de XAUt en vivo
+        // Desglose estricto por tipo de saldo (nunca mezcla saldo simulado con real)
+        const bucketsEl = document.getElementById('saas-xaut-buckets-breakdown');
+        if (bucketsEl && typeof walletSegregatedBalances !== 'undefined' && walletSegregatedBalances.loaded) {
+            const pills = [];
+            pills.push(`<span style="background: rgba(255,215,0,0.10); border: 1px solid rgba(255,215,0,0.32); color: #ffd700; padding: 2px 7px; border-radius: 4px;">Crédito Interno: ${Number(walletSegregatedBalances.balance_credito_interno || 0).toFixed(4)} XAUt</span>`);
+            if (Number(walletSegregatedBalances.balance_oro_custodiado || 0) > 0) {
+                pills.push(`<span style="background: rgba(52,199,89,0.12); border: 1px solid rgba(52,199,89,0.38); color: #5ef289; padding: 2px 7px; border-radius: 4px;">Oro Custodiado: ${Number(walletSegregatedBalances.balance_oro_custodiado).toFixed(4)} XAUt</span>`);
+            }
+            if (Number(walletSegregatedBalances.balance_simulado || 0) > 0) {
+                pills.push(`<span style="background: rgba(255,149,0,0.14); border: 1px solid rgba(255,149,0,0.45); color: #ffb340; padding: 2px 7px; border-radius: 4px;">⚠️ Simulado (No retirable / No P2P): ${Number(walletSegregatedBalances.balance_simulado).toFixed(4)} XAUt</span>`);
+            }
+            bucketsEl.innerHTML = pills.join('');
+        }
+
+        // Actualizar tarjeta de cotización de XAUt verificada en servidor
         const priceCard = document.getElementById('saas-xaut-price-card');
         const priceSubCard = document.getElementById('saas-xaut-price-sub-card');
         if (priceCard) {
-            const xautPrice = currentAirdropXautPrice || 2380.00;
-            priceCard.innerText = `$${formatNumber(xautPrice.toFixed(2))} USD`;
+            const hasServerRate = (typeof serverWalletMarketRate !== 'undefined' && serverWalletMarketRate.available && serverWalletMarketRate.xaut_price_usd > 0);
+            const isFreshRate = hasServerRate && serverWalletMarketRate.is_fresh === true;
+            const xautPrice = hasServerRate ? Number(serverWalletMarketRate.xaut_price_usd) : (currentAirdropXautPrice || 0);
+            const fxRate = (hasServerRate && serverWalletMarketRate.exchange_rate_gtq > 0) ? Number(serverWalletMarketRate.exchange_rate_gtq) : exchangeRate;
 
-            if (priceSubCard) {
-                if (activeCurrency === 'GTQ') {
-                    const priceInGTQ = xautPrice * exchangeRate;
-                    priceSubCard.innerText = `Equiv: Q${formatNumber(priceInGTQ.toFixed(2))} GTQ`;
-                    priceSubCard.style.color = '#ffd700'; // Estética gold premium
-                } else {
-                    priceSubCard.innerText = `🟢 COTIZACIÓN EN VIVO`;
+            if (isFreshRate) {
+                priceCard.innerText = `$${formatNumber(xautPrice.toFixed(2))} USD`;
+                if (priceSubCard) {
+                    const priceInGTQ = xautPrice * fxRate;
+                    priceSubCard.innerText = activeCurrency === 'GTQ'
+                        ? `🟢 VERIFICADA · Q${formatNumber(priceInGTQ.toFixed(2))} (Q${fxRate.toFixed(2)}/USD)`
+                        : `🟢 COTIZACIÓN VERIFICADA EN SERVIDOR`;
+                    priceSubCard.style.color = '#34c759';
+                }
+            } else if (isSupabaseActive && typeof serverWalletMarketRate !== 'undefined' && serverWalletMarketRate.checked) {
+                priceCard.innerText = hasServerRate ? `$${formatNumber(xautPrice.toFixed(2))} USD` : 'No disponible';
+                if (priceSubCard) {
+                    priceSubCard.innerText = `🔴 COTIZACIÓN VENCIDA / NO VERIFICADA — RETIROS BLOQUEADOS`;
+                    priceSubCard.style.color = '#ff453a';
+                }
+            } else {
+                priceCard.innerText = xautPrice > 0 ? `$${formatNumber(xautPrice.toFixed(2))} USD` : 'Verificando...';
+                if (priceSubCard) {
+                    priceSubCard.innerText = `⏳ SINCRONIZANDO CON SERVIDOR...`;
                     priceSubCard.style.color = 'var(--cyan)';
                 }
             }
@@ -5305,9 +5336,9 @@ async function executeB2bUsdtTransfer(event) {
     }
 
     // SI SUPABASE ESTÁ ACTIVO, EJECUTAR TRANSFERENCIA ATÓMICA EN SERVIDOR (transfer_xaut_p2p)
+    let serverTxRef = '';
     if (isSupabaseActive && supabaseClient) {
         try {
-            await fetchXautPriceForAirdrop();
             const idempotencyKey = 'P2P-' + Date.now().toString(36).toUpperCase() + '-' + Math.floor(100000 + Math.random() * 900000);
 
             const { data: txResult, error: rpcErr } = await supabaseClient.rpc('transfer_xaut_p2p', {
@@ -5321,12 +5352,14 @@ async function executeB2bUsdtTransfer(event) {
                 return;
             }
 
+            serverTxRef = txResult.reference || idempotencyKey;
             loggedInB2bClient.usdtBalance = parseFloat(txResult.new_balance_xaut ?? (loggedInB2bClient.usdtBalance - amount));
             localStorage.setItem('valorgt_active_b2b_client', JSON.stringify(loggedInB2bClient));
 
             if (typeof appendAdminLog === 'function') {
-                appendAdminLog("SECURITY", `ledger_node: Transferencia P2P confirmada en servidor (${txResult.reference}) de ${amount.toFixed(6)} XAUt hacia ${recipientEmail}.`, false);
+                appendAdminLog("SECURITY", `ledger_node: Transferencia P2P confirmada en servidor (${serverTxRef}) de ${amount.toFixed(6)} XAUt (${txResult.asset_mode || 'credito_interno'}) hacia ${recipientEmail}.`, false);
             }
+            await syncServerWalletState({ skipEdgeSync: true });
         } catch (err) {
             console.error("Fallo de red en transferencia P2P Supabase:", err);
             alert("⚠️ FALLO DE RED: No se pudo confirmar la transferencia en el servidor. Tu saldo NO fue modificado.");
@@ -5395,13 +5428,13 @@ async function executeB2bUsdtTransfer(event) {
     document.getElementById('b2b-usdt-transfer-form').reset();
 
     // Alerta de éxito
-    alert(`¡CONEXIÓN ESTABLECIDA CON EL LEDGER DE ORO DIGITAL!
+    alert(`¡TRANSFERENCIA CONFIRMADA EN EL LIBRO MAYOR!
     
-    ✅ Transferencia de ${amount.toFixed(4)} XAUt (Oro Digital) autorizada y confirmada.
+    ✅ Transferencia de ${amount.toFixed(4)} XAUt autorizada y confirmada por el servidor.
     Destinatario: ${recipientEmail}
-    Hash del Ledger: ${txHash.substring(0, 16)}...
+    Referencia del Ledger: ${serverTxRef}
     
-    Tu nuevo balance es de ${loggedInB2bClient.usdtBalance.toFixed(4)} XAUt.`);
+    Tu nuevo balance retirable es de ${loggedInB2bClient.usdtBalance.toFixed(4)} XAUt.`);
 }
 
 /**
@@ -11746,8 +11779,10 @@ function switchCommercialTab(tabId) {
         }
     }
     if (tabId === 'oro') {
-        fetchXautPriceForAirdrop().then(() => {
+        syncServerWalletState().then(() => {
             updateSaasMetricsHUD();
+            updateWithdrawalCalculations();
+            renderB2bWithdrawalsTable();
             if (typeof renderXautHistoryChart === 'function') {
                 renderXautHistoryChart();
             }
@@ -12264,24 +12299,185 @@ function syncCommercialPricingGridUI() {
     });
 }
 
+let serverWalletMarketRate = {
+    checked: false,
+    available: false,
+    is_fresh: false,
+    withdrawals_allowed: false,
+    xaut_price_usd: null,
+    exchange_rate_gtq: null,
+    is_live_verified: false,
+    xaut_source: null,
+    fx_source: null,
+    fetched_at: null,
+    expires_at: null,
+    block_reason: 'Sincronizando cotización oficial verificada del servidor...'
+};
+
+let walletSegregatedBalances = {
+    loaded: false,
+    balance_xaut: 0,
+    balance_credito_interno: 0,
+    balance_oro_custodiado: 0,
+    balance_simulado: 0,
+    reconciled: true
+};
+
+let lastEdgeRateSyncAttemptMs = 0;
+
+/**
+ * Sincroniza desde Supabase el resumen segregado de saldos XAUt y el estado de cotización oficial verificada.
+ * Si la cotización del servidor está vencida o pendiente de verificación, solicita actualización al Edge Function del servidor.
+ */
+async function syncServerWalletState(options = {}) {
+    if (!isSupabaseActive || !supabaseClient || !loggedInB2bClient) {
+        updateWithdrawalCalculations();
+        return null;
+    }
+
+    const applySummary = (summary) => {
+        if (!summary) return;
+        walletSegregatedBalances = {
+            loaded: true,
+            balance_xaut: Number(summary.balance_xaut || 0),
+            balance_credito_interno: Number(summary.balance_credito_interno || 0),
+            balance_oro_custodiado: Number(summary.balance_oro_custodiado || 0),
+            balance_simulado: Number(summary.balance_simulado || 0),
+            reconciled: summary.reconciled !== false
+        };
+        loggedInB2bClient.usdtBalance = walletSegregatedBalances.balance_xaut;
+        localStorage.setItem('valorgt_active_b2b_client', JSON.stringify(loggedInB2bClient));
+
+        if (summary.market_rate) {
+            serverWalletMarketRate = {
+                checked: true,
+                available: summary.market_rate.available === true,
+                is_fresh: summary.market_rate.is_fresh === true,
+                withdrawals_allowed: summary.market_rate.withdrawals_allowed === true,
+                xaut_price_usd: summary.market_rate.xaut_price_usd ? Number(summary.market_rate.xaut_price_usd) : null,
+                exchange_rate_gtq: summary.market_rate.exchange_rate_gtq ? Number(summary.market_rate.exchange_rate_gtq) : null,
+                is_live_verified: summary.market_rate.is_live_verified === true,
+                xaut_source: summary.market_rate.xaut_source || null,
+                fx_source: summary.market_rate.fx_source || null,
+                fetched_at: summary.market_rate.fetched_at || null,
+                expires_at: summary.market_rate.expires_at || null,
+                block_reason: summary.market_rate.block_reason || null
+            };
+            if (serverWalletMarketRate.is_fresh && serverWalletMarketRate.xaut_price_usd > 0) {
+                currentAirdropXautPrice = serverWalletMarketRate.xaut_price_usd;
+                isXautPriceFetched = true;
+                lastXautPriceFetchTime = Date.now();
+            }
+        }
+    };
+
+    try {
+        let { data: summary, error } = await supabaseClient.rpc('get_my_xaut_wallet_summary');
+        if (!error && summary) {
+            applySummary(summary);
+        }
+
+        const nowMs = Date.now();
+        if (!options.skipEdgeSync && !serverWalletMarketRate.is_fresh && (nowMs - lastEdgeRateSyncAttemptMs > 45000)) {
+            lastEdgeRateSyncAttemptMs = nowMs;
+            try {
+                await supabaseClient.functions.invoke('sync-xaut-market-rates', { body: {} });
+                const retryRes = await supabaseClient.rpc('get_my_xaut_wallet_summary');
+                if (!retryRes.error && retryRes.data) {
+                    applySummary(retryRes.data);
+                }
+            } catch (syncErr) {
+                console.warn('No se pudo refrescar la cotización oficial desde el Edge Function:', syncErr);
+            }
+        }
+    } catch (err) {
+        console.warn('Error sincronizando estado de billetera desde Supabase:', err);
+        serverWalletMarketRate.checked = true;
+        serverWalletMarketRate.is_fresh = false;
+        serverWalletMarketRate.withdrawals_allowed = false;
+        serverWalletMarketRate.block_reason = 'No se pudo verificar la cotización oficial en el servidor.';
+    }
+
+    updateSaasMetricsHUD();
+    updateWithdrawalCalculations();
+    return serverWalletMarketRate;
+}
+
 /**
  * Calcula en tiempo real las comisiones de red y los montos netos de retiros en GTQ
+ * usando EXCLUSIVAMENTE la cotización oficial verificada del servidor.
  */
 function updateWithdrawalCalculations() {
     const amountInput = document.getElementById('withdrawal-amount-xaut');
+    const bannerEl = document.getElementById('withdrawal-rate-status-banner');
+    const rateEl = document.getElementById('withdrawal-applied-rate');
+    const grossEl = document.getElementById('withdrawal-gross-gtq');
+    const feeEl = document.getElementById('withdrawal-fee-gtq');
+    const netEl = document.getElementById('withdrawal-net-gtq');
+    const submitBtn = document.getElementById('btn-submit-withdrawal');
     if (!amountInput) return;
 
+    const rateReady = serverWalletMarketRate.is_fresh === true
+        && serverWalletMarketRate.withdrawals_allowed === true
+        && serverWalletMarketRate.xaut_price_usd > 0
+        && serverWalletMarketRate.exchange_rate_gtq > 0;
+
+    const onlySimulated = walletSegregatedBalances.loaded
+        && walletSegregatedBalances.balance_xaut <= 0
+        && walletSegregatedBalances.balance_simulado > 0;
+
+    if (bannerEl) {
+        if (!rateReady) {
+            const reason = serverWalletMarketRate.block_reason || 'Cotización oficial vencida o no verificada en vivo.';
+            bannerEl.style.background = 'rgba(255, 59, 48, 0.14)';
+            bannerEl.style.borderColor = 'rgba(255, 59, 48, 0.55)';
+            bannerEl.style.color = '#ffb4ae';
+            bannerEl.innerHTML = `🔴 <strong>RETIROS BLOQUEADOS:</strong> ${reason}`;
+        } else if (onlySimulated) {
+            bannerEl.style.background = 'rgba(255, 149, 0, 0.14)';
+            bannerEl.style.borderColor = 'rgba(255, 149, 0, 0.55)';
+            bannerEl.style.color = '#ffd28a';
+            bannerEl.innerHTML = `⚠️ <strong>SALDO SIMULADO NO RETIRABLE:</strong> Tu saldo actual (${walletSegregatedBalances.balance_simulado.toFixed(4)} XAUt) es simulado y permanece separado de los fondos reales.`;
+        } else {
+            const fetchedLabel = serverWalletMarketRate.fetched_at
+                ? new Date(serverWalletMarketRate.fetched_at).toLocaleTimeString('es-GT', { hour: '2-digit', minute: '2-digit' })
+                : 'en vivo';
+            const srcLabel = [serverWalletMarketRate.xaut_source, serverWalletMarketRate.fx_source].filter(Boolean).join(' · ');
+            bannerEl.style.background = 'rgba(52, 199, 89, 0.12)';
+            bannerEl.style.borderColor = 'rgba(52, 199, 89, 0.45)';
+            bannerEl.style.color = '#a8f5be';
+            bannerEl.innerHTML = `🟢 <strong>Cotización verificada (${fetchedLabel}):</strong> $${formatNumber(serverWalletMarketRate.xaut_price_usd.toFixed(2))} USD · Q${serverWalletMarketRate.exchange_rate_gtq.toFixed(4)}/USD` + (srcLabel ? `<br><span style="opacity:0.85; font-size:0.6rem;">Fuentes: ${srcLabel}</span>` : '');
+        }
+    }
+
+    if (submitBtn) {
+        const shouldBlock = !rateReady || onlySimulated;
+        submitBtn.disabled = shouldBlock;
+        submitBtn.style.opacity = shouldBlock ? '0.45' : '1';
+        submitBtn.style.cursor = shouldBlock ? 'not-allowed' : 'pointer';
+    }
+
+    if (!rateReady) {
+        if (rateEl) rateEl.innerText = 'Bloqueada (sin tasa vigente)';
+        if (grossEl) grossEl.innerText = 'Q0.00';
+        if (feeEl) feeEl.innerText = '-Q0.00';
+        if (netEl) netEl.innerText = 'Q0.00';
+        return;
+    }
+
     const amount = parseFloat(amountInput.value) || 0;
-    const xautPrice = currentAirdropXautPrice || 2380.00;
+    const xautPrice = Number(serverWalletMarketRate.xaut_price_usd);
+    const fxRate = Number(serverWalletMarketRate.exchange_rate_gtq);
 
     const grossUSD = amount * xautPrice;
-    const grossGTQ = grossUSD * exchangeRate;
+    const grossGTQ = grossUSD * fxRate;
     const feeGTQ = grossGTQ * 0.04;
     const netGTQ = grossGTQ - feeGTQ;
 
-    document.getElementById('withdrawal-gross-gtq').innerText = `Q${formatNumber(grossGTQ.toFixed(2))}`;
-    document.getElementById('withdrawal-fee-gtq').innerText = `-Q${formatNumber(feeGTQ.toFixed(2))}`;
-    document.getElementById('withdrawal-net-gtq').innerText = `Q${formatNumber(netGTQ.toFixed(2))}`;
+    if (rateEl) rateEl.innerText = `$${formatNumber(xautPrice.toFixed(2))} × Q${fxRate.toFixed(4)}`;
+    if (grossEl) grossEl.innerText = `Q${formatNumber(grossGTQ.toFixed(2))}`;
+    if (feeEl) feeEl.innerText = `-Q${formatNumber(feeGTQ.toFixed(2))}`;
+    if (netEl) netEl.innerText = `Q${formatNumber(netGTQ.toFixed(2))}`;
 }
 
 /**
@@ -12312,40 +12508,57 @@ async function executeB2bWithdrawal(event) {
         return;
     }
 
-    // Validar fondos del balance comercial
-    if (loggedInB2bClient.usdtBalance < amount) {
-        alert(`⚠️ FONDOS INSUFICIENTES: Tu balance actual es de ${loggedInB2bClient.usdtBalance.toFixed(4)} XAUt. No cuentas con fondos suficientes para retirar ${amount.toFixed(4)} XAUt.`);
+    if (!isSupabaseActive || !supabaseClient) {
+        alert("⚠️ Los retiros bancarios requieren conexión activa con el servidor seguro de ValorGT.");
         return;
     }
 
-    const xautPrice = currentAirdropXautPrice || 2380.00;
+    await syncServerWalletState({ skipEdgeSync: false });
+
+    if (!serverWalletMarketRate.is_fresh || !serverWalletMarketRate.withdrawals_allowed) {
+        alert(`🔴 RETIRO BLOQUEADO POR EL SERVIDOR:\n${serverWalletMarketRate.block_reason || 'La cotización oficial XAUt/GTQ está vencida o no verificada en vivo.'}`);
+        return;
+    }
+
+    const realAvailable = walletSegregatedBalances.loaded
+        ? walletSegregatedBalances.balance_xaut
+        : (loggedInB2bClient.usdtBalance || 0);
+
+    if (realAvailable <= 0 && walletSegregatedBalances.balance_simulado > 0) {
+        alert("⚠️ OPERACIÓN RECHAZADA: Un saldo simulado no puede retirarse a cuenta bancaria.");
+        return;
+    }
+
+    if (realAvailable < amount) {
+        alert(`⚠️ FONDOS REALES INSUFICIENTES: Tu saldo retirable actual es de ${realAvailable.toFixed(4)} XAUt. No cuentas con fondos suficientes para retirar ${amount.toFixed(4)} XAUt.`);
+        return;
+    }
+
+    const xautPrice = Number(serverWalletMarketRate.xaut_price_usd);
+    const fxRate = Number(serverWalletMarketRate.exchange_rate_gtq);
     const grossUSD = amount * xautPrice;
-    const grossGTQ = grossUSD * exchangeRate;
+    const grossGTQ = grossUSD * fxRate;
     const feeGTQ = grossGTQ * 0.04;
     const netGTQ = grossGTQ - feeGTQ;
 
     // Validar mínimo neto Q100
     if (netGTQ < 100) {
-        alert(`⚠️ RETIRO MÍNIMO NO ALCANZADO: El monto neto solicitado a recibir es de Q${netGTQ.toFixed(2)}. Las políticas transaccionales de ValorGT AI exigen que el monto neto a transferir en cuenta bancaria sea mayor o igual a Q100.00.`);
+        alert(`⚠️ RETIRO MÍNIMO NO ALCANZADO: El monto neto calculado con la cotización oficial del servidor es de Q${netGTQ.toFixed(2)}. El mínimo neto a transferir es Q100.00.`);
         return;
     }
 
     const confirmMessage =
         `¿Deseas confirmar la solicitud de retiro de Tether Gold (XAUt)?\n\n` +
+        `• Cotización Oficial Servidor: $${xautPrice.toFixed(2)} USD × Q${fxRate.toFixed(4)}/USD\n` +
         `• Débito en Cartera: -${amount.toFixed(6)} XAUt\n` +
         `• Equivalente Bruto: Q${grossGTQ.toFixed(2)}\n` +
         `• Comisión de Red (4%): Q${feeGTQ.toFixed(2)}\n` +
         `• Monto Neto a Recibir: Q${netGTQ.toFixed(2)}\n\n` +
         `• Banco Destinatario: ${bank}\n` +
         `• Cuenta: ${account} (${type})\n\n` +
-        `Este retiro se debitará de tu balance y quedará pendiente de transferencia bancaria por parte de la administración.`;
+        `Este retiro se debitará de tu balance real y quedará pendiente de transferencia bancaria por parte de la administración.`;
 
     if (!confirm(confirmMessage)) return;
-
-    if (!isSupabaseActive || !supabaseClient) {
-        alert("⚠️ Los retiros bancarios requieren conexión activa con el servidor seguro de ValorGT.");
-        return;
-    }
 
     const idempotencyKey = 'WTH-' + Date.now().toString(36).toUpperCase() + '-' + Math.floor(100000 + Math.random() * 900000);
     let savedWithdrawal = null;
@@ -12369,17 +12582,7 @@ async function executeB2bWithdrawal(event) {
         return;
     }
 
-    try {
-        const { data: summary } = await supabaseClient.rpc('get_my_xaut_wallet_summary');
-        if (summary && typeof summary.balance_xaut !== 'undefined') {
-            loggedInB2bClient.usdtBalance = parseFloat(summary.balance_xaut);
-        } else {
-            loggedInB2bClient.usdtBalance = Math.max(0, loggedInB2bClient.usdtBalance - amount);
-        }
-    } catch (_) {
-        loggedInB2bClient.usdtBalance = Math.max(0, loggedInB2bClient.usdtBalance - amount);
-    }
-    localStorage.setItem('valorgt_active_b2b_client', JSON.stringify(loggedInB2bClient));
+    await syncServerWalletState({ skipEdgeSync: true });
 
     if (typeof appendAdminLog === 'function') {
         appendAdminLog("SAAS", `withdrawal_node: Solicitud bancaria ${savedWithdrawal.id} confirmada en servidor para ${loggedInB2bClient.name} - Banco: ${bank} - Neto: Q${Number(savedWithdrawal.net_gtq).toFixed(2)}.`, false);
@@ -12392,7 +12595,7 @@ async function executeB2bWithdrawal(event) {
 
     alert(`✅ SOLICITUD DE RETIRO CONFIRMADA EN SERVIDOR\n\n` +
         `Referencia: #${savedWithdrawal.id}\n` +
-        `Monto reservado: ${Number(savedWithdrawal.amount_xaut).toFixed(6)} XAUt (crédito contable interno)\n` +
+        `Monto reservado: ${Number(savedWithdrawal.amount_xaut).toFixed(6)} XAUt (${savedWithdrawal.asset_mode || 'credito_interno'})\n` +
         `Neto a transferir: Q${Number(savedWithdrawal.net_gtq).toFixed(2)}\n` +
         `Estado: PENDIENTE DE VALIDACIÓN Y PAGO ADMINISTRATIVO.`);
 }

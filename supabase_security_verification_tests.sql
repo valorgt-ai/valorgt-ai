@@ -219,23 +219,78 @@ BEGIN
     BEGIN PERFORM public.admin_adjust_xaut_wallet('REPRO-NOADMIN', 'credit', ARRAY[v_user_b.id], 1.0, 2500, 'test', 'credito_interno'); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := true; END;
     v_res := v_res || jsonb_build_object('wallet_non_admin_adjust_blocked', v_ok);
 
-    -- B2. Admin acredita con idempotencia + actor_id + motivo
+    -- B2. Admin acredita simulado primero y luego credito_interno: NO debe reclasificar ni sumar al saldo real
     PERFORM set_config('request.jwt.claims', json_build_object('sub', v_admin.id::text, 'email', v_admin.email, 'role', 'authenticated')::text, true);
-    v_adm1 := public.admin_adjust_xaut_wallet('REPRO-ADM-01', 'credit', ARRAY[v_user_a.id], 0.5000, 2500.00, 'Prueba reproducible crédito', 'credito_interno');
-    v_adm2 := public.admin_adjust_xaut_wallet('REPRO-ADM-01', 'credit', ARRAY[v_user_a.id], 0.5000, 2500.00, 'Prueba reproducible crédito', 'credito_interno');
+    PERFORM public.admin_adjust_xaut_wallet('REPRO-SIM-A', 'credit', ARRAY[v_user_a.id], 5.0000, 3500.00, 'Saldo simulado previo', 'simulado');
+    v_adm1 := public.admin_adjust_xaut_wallet('REPRO-ADM-01', 'credit', ARRAY[v_user_a.id], 0.5000, 3500.00, 'Prueba reproducible crédito', 'credito_interno');
+    v_adm2 := public.admin_adjust_xaut_wallet('REPRO-ADM-01', 'credit', ARRAY[v_user_a.id], 0.5000, 3500.00, 'Prueba reproducible crédito', 'credito_interno');
+    PERFORM public.admin_adjust_xaut_wallet('REPRO-ORO-A', 'credit', ARRAY[v_user_a.id], 0.3000, 3500.00, 'Oro custodiado separado', 'oro_custodiado');
     v_res := v_res || jsonb_build_object('wallet_admin_credit_idempotent', ((v_adm1->>'processed')::int = 1 AND (v_adm2->>'skipped_idempotent')::int = 1));
 
-    -- B3. P2P atómico + idempotencia + bloqueo de sobregiro
+    -- Verificar que el saldo simulado previo (5.0) NO fue reclasificado al acreditar credito_interno ni oro_custodiado
     PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_a.id::text, 'email', v_user_a.email, 'role', 'authenticated')::text, true);
-    v_p2p1 := public.transfer_xaut_p2p('REPRO-P2P-01', v_user_b.email, 0.1000, 2500.00, 7.78);
-    v_p2p2 := public.transfer_xaut_p2p('REPRO-P2P-01', v_user_b.email, 0.1000, 2500.00, 7.78);
-    BEGIN PERFORM public.transfer_xaut_p2p('REPRO-P2P-OVER', v_user_b.email, 9999.0, 2500.00, 7.78); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := true; END;
+    v_sum_a := public.get_my_xaut_wallet_summary();
     v_res := v_res || jsonb_build_object(
-        'wallet_p2p_atomic_idempotent', ((v_p2p1->>'already_processed')::boolean = false AND (v_p2p2->>'already_processed')::boolean = true),
-        'wallet_p2p_overdraft_blocked', v_ok
+        'wallet_admin_credit_no_reclassification',
+        ((v_sum_a->>'balance_simulado')::numeric = 5.0000
+         AND (v_sum_a->>'balance_credito_interno')::numeric = 0.5000
+         AND (v_sum_a->>'balance_oro_custodiado')::numeric = 0.3000
+         AND (v_sum_a->>'balance_xaut')::numeric = 0.8000)
     );
 
-    -- B4. Retiro: tasas del servidor (ignora tasas falsificadas del navegador) + mínimo Q100 + idempotencia + rechazo con reembolso
+    -- B3. P2P atómico + segregación estricta (receptor tiene saldo simulado previo; no se mezcla) + idempotencia + bloqueo de sobregiro
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_admin.id::text, 'email', v_admin.email, 'role', 'authenticated')::text, true);
+    PERFORM public.admin_adjust_xaut_wallet('REPRO-SIM-B', 'credit', ARRAY[v_user_b.id], 3.0000, 3500.00, 'Saldo simulado previo B', 'simulado');
+    PERFORM public.admin_adjust_xaut_wallet('REPRO-ORO-B', 'credit', ARRAY[v_user_b.id], 1.0000, 3500.00, 'Oro custodiado previo B', 'oro_custodiado');
+
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_a.id::text, 'email', v_user_a.email, 'role', 'authenticated')::text, true);
+    v_p2p1 := public.transfer_xaut_p2p_by_mode('REPRO-P2P-01', v_user_b.email, 0.1000, 'credito_interno');
+    v_p2p2 := public.transfer_xaut_p2p_by_mode('REPRO-P2P-01', v_user_b.email, 0.1000, 'credito_interno');
+    BEGIN PERFORM public.transfer_xaut_p2p_by_mode('REPRO-P2P-OVER', v_user_b.email, 0.7000, 'credito_interno'); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := true; END;
+    v_res := v_res || jsonb_build_object(
+        'wallet_p2p_atomic_idempotent', ((v_p2p1->>'already_processed')::boolean = false AND (v_p2p2->>'already_processed')::boolean = true),
+        'wallet_p2p_overdraft_and_bucket_mix_blocked', v_ok
+    );
+
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_b.id::text, 'email', v_user_b.email, 'role', 'authenticated')::text, true);
+    v_sum_b := public.get_my_xaut_wallet_summary();
+    v_res := v_res || jsonb_build_object(
+        'wallet_p2p_receiver_buckets_separated',
+        ((v_sum_b->>'balance_credito_interno')::numeric = 0.1000
+         AND (v_sum_b->>'balance_oro_custodiado')::numeric = 1.0000
+         AND (v_sum_b->>'balance_simulado')::numeric = 3.0000
+         AND (v_sum_b->>'balance_xaut')::numeric = 1.1000)
+    );
+
+    -- B4. Cotizaciones: valor inicial/manual NO verificado bloquea retiros; vencida bloquea retiros; verificada vigente permite retiro ignorando tasas del cliente
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_admin.id::text, 'email', v_admin.email, 'role', 'authenticated')::text, true);
+    PERFORM public.set_official_xaut_market_rates(2650.00, 7.78, 'valor_gt_server_oracle');
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_a.id::text, 'email', v_user_a.email, 'role', 'authenticated')::text, true);
+    BEGIN PERFORM public.request_xaut_withdrawal('REPRO-WTH-UNVER', 0.0500, 'BI', '2700012345', 'Monetaria', 999999.00, 500.00); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := true; END;
+    v_res := v_res || jsonb_build_object('wallet_unverified_seed_rate_blocks_withdrawal', v_ok);
+
+    BEGIN PERFORM public.record_verified_xaut_market_rates(9999.00, 9.00, 'hack', 'hack', 900); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := true; END;
+    v_res := v_res || jsonb_build_object('wallet_user_cannot_forge_verified_oracle', v_ok);
+
+    -- Simular tasa verificada vencida -> debe bloquear retiros
+    EXECUTE 'RESET ROLE';
+    PERFORM set_config('request.jwt.claims', '{}', true);
+    PERFORM public.record_verified_xaut_market_rates(3500.00, 7.65, 'coingecko+okx', 'open_er_api', 900);
+    UPDATE public.wallet_market_rates SET fetched_at = now() - interval '20 minutes', expires_at = now() - interval '5 minutes' WHERE id = 'xaut_gtq';
+
+    EXECUTE 'SET LOCAL ROLE authenticated';
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_a.id::text, 'email', v_user_a.email, 'role', 'authenticated')::text, true);
+    BEGIN PERFORM public.request_xaut_withdrawal('REPRO-WTH-EXP', 0.0500, 'BI', '2700012345', 'Monetaria'); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := true; END;
+    v_res := v_res || jsonb_build_object('wallet_expired_rate_blocks_withdrawal', v_ok);
+
+    -- Activar cotización verificada vigente en servidor -> retiros operan solo con tasa del servidor
+    EXECUTE 'RESET ROLE';
+    PERFORM set_config('request.jwt.claims', '{}', true);
+    PERFORM public.record_verified_xaut_market_rates(3500.00, 7.65, 'coingecko+okx', 'open_er_api', 900);
+
+    EXECUTE 'SET LOCAL ROLE authenticated';
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_a.id::text, 'email', v_user_a.email, 'role', 'authenticated')::text, true);
+
     BEGIN PERFORM public.request_xaut_withdrawal('REPRO-WTH-TINY', 0.0001, 'BI', '12345678', 'Monetaria', 999999.00, 500.00); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := true; END;
     v_res := v_res || jsonb_build_object('wallet_withdrawal_min_q100_enforced_ignoring_forged_rate', v_ok);
 
@@ -243,21 +298,17 @@ BEGIN
     SELECT * INTO v_wth2 FROM public.request_xaut_withdrawal('REPRO-WTH-01', 0.0500, 'Banco Industrial', '2700012345', 'Monetaria', 999999.00, 500.00);
     v_res := v_res || jsonb_build_object(
         'wallet_withdrawal_idempotent', (v_wth1.id = v_wth2.id AND v_wth1.status = 'pendiente'),
-        'wallet_withdrawal_uses_server_rates_not_client', (v_wth1.xaut_price_usd < 50000 AND v_wth1.exchange_rate <= 15.0)
+        'wallet_withdrawal_uses_server_rates_not_client', (v_wth1.xaut_price_usd = 3500.00 AND v_wth1.exchange_rate = 7.6500)
     );
 
     -- B4b. Usuario normal no puede alterar wallet_market_rates; saldo SIMULADO bloqueado en retiro y en P2P
     BEGIN PERFORM public.set_official_xaut_market_rates(99999, 10, 'hack'); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := true; END;
     v_res := v_res || jsonb_build_object('wallet_non_admin_rate_update_blocked', v_ok);
 
-    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_admin.id::text, 'email', v_admin.email, 'role', 'authenticated')::text, true);
-    PERFORM public.admin_adjust_xaut_wallet('REPRO-SIM-B', 'credit', ARRAY[v_user_b.id], 1.0000, 2650.00, 'Saldo simulado prueba', 'simulado');
-    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_b.id::text, 'email', v_user_b.email, 'role', 'authenticated')::text, true);
-
-    BEGIN PERFORM public.request_xaut_withdrawal('REPRO-WTH-SIM', 0.1000, 'BI', '2700099999', 'Monetaria'); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := (SQLERRM ILIKE '%simulado%'); END;
+    BEGIN PERFORM public.request_xaut_withdrawal_by_mode('REPRO-WTH-SIM', 0.1000, 'BI', '2700099999', 'Monetaria', 'simulado'); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := (SQLERRM ILIKE '%simulado%'); END;
     v_res := v_res || jsonb_build_object('wallet_simulated_balance_withdrawal_blocked', v_ok);
 
-    BEGIN PERFORM public.transfer_xaut_p2p('REPRO-P2P-SIM', v_user_a.email, 0.1000); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := (SQLERRM ILIKE '%simulado%'); END;
+    BEGIN PERFORM public.transfer_xaut_p2p_by_mode('REPRO-P2P-SIM', v_user_b.email, 0.1000, 'simulado'); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := (SQLERRM ILIKE '%simulado%'); END;
     v_res := v_res || jsonb_build_object('wallet_simulated_balance_p2p_blocked', v_ok);
 
     PERFORM set_config('request.jwt.claims', json_build_object('sub', v_admin.id::text, 'email', v_admin.email, 'role', 'authenticated')::text, true);

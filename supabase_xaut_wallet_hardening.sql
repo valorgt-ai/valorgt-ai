@@ -16,7 +16,18 @@ ALTER TABLE public.profiles ALTER COLUMN usdt_balance SET DEFAULT 0.00000000;
 
 -- 2. ESQUEMA, RESTRICCIONES E ÍNDICES DE SALDOS_ORO, HISTORIAL_ORO, TRANSACTIONS Y WITHDRAWAL_REQUESTS
 ALTER TABLE public.saldos_oro
-    ADD COLUMN IF NOT EXISTS asset_mode text NOT NULL DEFAULT 'credito_interno';
+    ADD COLUMN IF NOT EXISTS asset_mode text NOT NULL DEFAULT 'credito_interno',
+    ADD COLUMN IF NOT EXISTS balance_credito_interno numeric(18, 8) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS balance_oro_custodiado numeric(18, 8) NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS balance_simulado numeric(18, 8) NOT NULL DEFAULT 0;
+
+UPDATE public.saldos_oro
+   SET balance_credito_interno = CASE WHEN asset_mode = 'credito_interno' THEN coalesce(balance_xaut, 0) ELSE 0 END,
+       balance_oro_custodiado  = CASE WHEN asset_mode = 'oro_custodiado'  THEN coalesce(balance_xaut, 0) ELSE 0 END,
+       balance_simulado        = CASE WHEN asset_mode = 'simulado'        THEN coalesce(balance_xaut, 0) ELSE 0 END,
+       balance_xaut            = CASE WHEN asset_mode IN ('credito_interno', 'oro_custodiado') THEN coalesce(balance_xaut, 0) ELSE 0 END
+ WHERE (balance_credito_interno + balance_oro_custodiado + balance_simulado) = 0
+   AND coalesce(balance_xaut, 0) > 0;
 
 DO $$
 BEGIN
@@ -27,6 +38,22 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'saldos_oro_asset_mode_check') THEN
         ALTER TABLE public.saldos_oro
             ADD CONSTRAINT saldos_oro_asset_mode_check CHECK (asset_mode IN ('credito_interno', 'oro_custodiado', 'simulado'));
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'saldos_oro_credito_interno_non_negative') THEN
+        ALTER TABLE public.saldos_oro
+            ADD CONSTRAINT saldos_oro_credito_interno_non_negative CHECK (balance_credito_interno >= 0);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'saldos_oro_oro_custodiado_non_negative') THEN
+        ALTER TABLE public.saldos_oro
+            ADD CONSTRAINT saldos_oro_oro_custodiado_non_negative CHECK (balance_oro_custodiado >= 0);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'saldos_oro_simulado_non_negative') THEN
+        ALTER TABLE public.saldos_oro
+            ADD CONSTRAINT saldos_oro_simulado_non_negative CHECK (balance_simulado >= 0);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'saldos_oro_withdrawable_invariant') THEN
+        ALTER TABLE public.saldos_oro
+            ADD CONSTRAINT saldos_oro_withdrawable_invariant CHECK (balance_xaut = balance_credito_interno + balance_oro_custodiado);
     END IF;
 END $$;
 
@@ -126,14 +153,56 @@ CREATE TABLE IF NOT EXISTS public.wallet_market_rates (
     xaut_price_usd numeric(12, 2) NOT NULL CHECK (xaut_price_usd > 0 AND xaut_price_usd <= 50000),
     exchange_rate_gtq numeric(10, 4) NOT NULL CHECK (exchange_rate_gtq >= 5.0 AND exchange_rate_gtq <= 15.0),
     is_active boolean NOT NULL DEFAULT true,
+    is_live_verified boolean NOT NULL DEFAULT false,
+    max_age_seconds integer NOT NULL DEFAULT 900 CHECK (max_age_seconds BETWEEN 60 AND 86400),
+    fetched_at timestamptz,
+    expires_at timestamptz,
     source text NOT NULL DEFAULT 'valor_gt_server_oracle',
+    xaut_source text,
+    fx_source text,
+    last_error text,
     updated_at timestamptz NOT NULL DEFAULT now(),
     updated_by uuid REFERENCES auth.users(id)
 );
 
-INSERT INTO public.wallet_market_rates (id, xaut_price_usd, exchange_rate_gtq, is_active, source, updated_at)
-VALUES ('xaut_gtq', 2650.00, 7.7800, true, 'valor_gt_server_oracle', now())
+ALTER TABLE public.wallet_market_rates
+    ADD COLUMN IF NOT EXISTS is_live_verified boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS max_age_seconds integer NOT NULL DEFAULT 900,
+    ADD COLUMN IF NOT EXISTS fetched_at timestamptz,
+    ADD COLUMN IF NOT EXISTS expires_at timestamptz,
+    ADD COLUMN IF NOT EXISTS xaut_source text,
+    ADD COLUMN IF NOT EXISTS fx_source text,
+    ADD COLUMN IF NOT EXISTS last_error text;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'wallet_market_rates_max_age_check') THEN
+        ALTER TABLE public.wallet_market_rates
+            ADD CONSTRAINT wallet_market_rates_max_age_check CHECK (max_age_seconds BETWEEN 60 AND 86400);
+    END IF;
+END $$;
+
+-- Los valores iniciales sembrados NO son una cotización verificada en vivo (is_live_verified = false)
+INSERT INTO public.wallet_market_rates (id, xaut_price_usd, exchange_rate_gtq, is_active, is_live_verified, source, last_error, updated_at)
+VALUES ('xaut_gtq', 2650.00, 7.7800, true, false, 'valor_gt_server_oracle', 'Cotizacion inicial sin verificacion en vivo', now())
 ON CONFLICT (id) DO NOTHING;
+
+CREATE OR REPLACE FUNCTION public.derive_primary_xaut_asset_mode(
+    p_credito numeric,
+    p_custodiado numeric,
+    p_simulado numeric
+)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+SET search_path = public
+AS $$
+    SELECT CASE
+        WHEN coalesce(p_credito, 0) = 0 AND coalesce(p_custodiado, 0) = 0 AND coalesce(p_simulado, 0) > 0 THEN 'simulado'
+        WHEN coalesce(p_custodiado, 0) > 0 AND coalesce(p_credito, 0) = 0 THEN 'oro_custodiado'
+        ELSE 'credito_interno'
+    END;
+$$;
 
 CREATE INDEX IF NOT EXISTS idx_wallet_market_rates_updated_by
     ON public.wallet_market_rates (updated_by)
@@ -368,7 +437,7 @@ $$;
 
 REVOKE ALL ON FUNCTION public.protect_profile_membership() FROM PUBLIC, anon, authenticated;
 
--- 7. RPCs ADMINISTRATIVOS ENDURECIDOS (SOLO ADMIN + SEARCH_PATH FIJO + FOR UPDATE + AUDITORÍA)
+-- 7. RPCs ADMINISTRATIVOS ENDURECIDOS (SALDOS ESTRICTAMENTE SEGREGADOS POR CATEGORÍA + FOR UPDATE + AUDITORÍA)
 CREATE OR REPLACE FUNCTION public.distribuir_airdrop_oro(
     p_usuario_ids uuid[],
     p_monto_usd_por_usuario numeric,
@@ -383,7 +452,7 @@ AS $$
 DECLARE
     v_admin_id uuid := (SELECT auth.uid());
     u_id uuid;
-    v_new_balance numeric(18, 8);
+    v_row public.saldos_oro;
     v_calc_usd numeric(12, 2);
 BEGIN
     IF NOT public.is_valorgt_admin() THEN
@@ -391,7 +460,7 @@ BEGIN
     END IF;
 
     IF array_length(p_usuario_ids, 1) IS NULL OR array_length(p_usuario_ids, 1) = 0 THEN
-        RAISE EXCEPTION 'La lista de usuarios no puede estar vacía.';
+        RAISE EXCEPTION 'La lista de usuarios no puede estar vacia.';
     END IF;
 
     IF coalesce(p_monto_xaut_por_usuario, 0) <= 0 OR coalesce(p_precio_pivote, 0) <= 0 THEN
@@ -401,25 +470,29 @@ BEGIN
     v_calc_usd := round(p_monto_xaut_por_usuario * p_precio_pivote, 2);
 
     FOR u_id IN SELECT DISTINCT unnest(p_usuario_ids) ORDER BY 1 LOOP
-        INSERT INTO public.saldos_oro (usuario_id, balance_xaut, asset_mode, updated_at)
-        VALUES (u_id, p_monto_xaut_por_usuario, 'credito_interno', now())
-        ON CONFLICT (usuario_id)
-        DO UPDATE SET
-            balance_xaut = public.saldos_oro.balance_xaut + EXCLUDED.balance_xaut,
-            updated_at = now()
-        RETURNING balance_xaut INTO v_new_balance;
+        INSERT INTO public.saldos_oro (usuario_id, balance_xaut, balance_credito_interno, balance_oro_custodiado, balance_simulado, asset_mode, updated_at)
+        VALUES (u_id, 0, 0, 0, 0, 'credito_interno', now())
+        ON CONFLICT (usuario_id) DO NOTHING;
+
+        UPDATE public.saldos_oro
+           SET balance_credito_interno = balance_credito_interno + p_monto_xaut_por_usuario,
+               balance_xaut = (balance_credito_interno + p_monto_xaut_por_usuario) + balance_oro_custodiado,
+               asset_mode = public.derive_primary_xaut_asset_mode(balance_credito_interno + p_monto_xaut_por_usuario, balance_oro_custodiado, balance_simulado),
+               updated_at = now()
+         WHERE usuario_id = u_id
+         RETURNING * INTO v_row;
 
         INSERT INTO public.historial_oro (
             usuario_id, tipo, movement_type, monto_usd, monto_xaut, delta_xaut,
             precio_pivote_xaut, asset_mode, actor_id, reason, reference_code, fecha
         ) VALUES (
             u_id, 'airdrop_mensual', 'airdrop_mensual', v_calc_usd, p_monto_xaut_por_usuario, p_monto_xaut_por_usuario,
-            p_precio_pivote, 'credito_interno', v_admin_id, 'Distribución administrativa de crédito indexado XAUt',
+            p_precio_pivote, 'credito_interno', v_admin_id, 'Distribucion administrativa de credito indexado XAUt',
             'AIR-' || upper(substr(md5(u_id::text || clock_timestamp()::text), 1, 8)), now()
         );
 
         UPDATE public.profiles
-           SET usdt_balance = v_new_balance
+           SET usdt_balance = v_row.balance_xaut
          WHERE id = u_id;
     END LOOP;
 END;
@@ -442,8 +515,7 @@ AS $$
 DECLARE
     v_admin_id uuid := (SELECT auth.uid());
     u_id uuid;
-    v_balance numeric(18, 8);
-    v_new_balance numeric(18, 8);
+    v_row public.saldos_oro;
     v_calc_usd numeric(12, 2);
 BEGIN
     IF NOT public.is_valorgt_admin() THEN
@@ -451,7 +523,7 @@ BEGIN
     END IF;
 
     IF array_length(p_usuario_ids, 1) IS NULL OR array_length(p_usuario_ids, 1) = 0 THEN
-        RAISE EXCEPTION 'La lista de usuarios no puede estar vacía.';
+        RAISE EXCEPTION 'La lista de usuarios no puede estar vacia.';
     END IF;
 
     IF coalesce(p_monto_xaut_por_usuario, 0) <= 0 OR coalesce(p_precio_pivote, 0) <= 0 THEN
@@ -461,33 +533,34 @@ BEGIN
     v_calc_usd := round(p_monto_xaut_por_usuario * p_precio_pivote, 2);
 
     FOR u_id IN SELECT DISTINCT unnest(p_usuario_ids) ORDER BY 1 LOOP
-        SELECT balance_xaut INTO v_balance
+        SELECT * INTO v_row
           FROM public.saldos_oro
          WHERE usuario_id = u_id
          FOR UPDATE;
 
-        IF v_balance IS NULL OR v_balance < p_monto_xaut_por_usuario THEN
-            RAISE EXCEPTION 'Fondos insuficientes para extraer % XAUt del usuario %.', p_monto_xaut_por_usuario, u_id;
+        IF NOT FOUND OR v_row.balance_credito_interno < p_monto_xaut_por_usuario THEN
+            RAISE EXCEPTION 'Fondos insuficientes en credito_interno para extraer % XAUt del usuario %.', p_monto_xaut_por_usuario, u_id;
         END IF;
 
-        v_new_balance := v_balance - p_monto_xaut_por_usuario;
-
         UPDATE public.saldos_oro
-           SET balance_xaut = v_new_balance,
+           SET balance_credito_interno = balance_credito_interno - p_monto_xaut_por_usuario,
+               balance_xaut = (balance_credito_interno - p_monto_xaut_por_usuario) + balance_oro_custodiado,
+               asset_mode = public.derive_primary_xaut_asset_mode(balance_credito_interno - p_monto_xaut_por_usuario, balance_oro_custodiado, balance_simulado),
                updated_at = now()
-         WHERE usuario_id = u_id;
+         WHERE usuario_id = u_id
+         RETURNING * INTO v_row;
 
         INSERT INTO public.historial_oro (
             usuario_id, tipo, movement_type, monto_usd, monto_xaut, delta_xaut,
             precio_pivote_xaut, asset_mode, actor_id, reason, reference_code, fecha
         ) VALUES (
             u_id, 'canje', 'ajuste_admin_debito', v_calc_usd, p_monto_xaut_por_usuario, -p_monto_xaut_por_usuario,
-            p_precio_pivote, 'credito_interno', v_admin_id, 'Extracción administrativa de crédito indexado XAUt',
+            p_precio_pivote, 'credito_interno', v_admin_id, 'Extraccion administrativa de credito indexado XAUt',
             'DEB-' || upper(substr(md5(u_id::text || clock_timestamp()::text), 1, 8)), now()
         );
 
         UPDATE public.profiles
-           SET usdt_balance = v_new_balance
+           SET usdt_balance = v_row.balance_xaut
          WHERE id = u_id;
     END LOOP;
 END;
@@ -517,8 +590,11 @@ DECLARE
     v_reason text := nullif(trim(coalesce(p_reason, '')), '');
     u_id uuid;
     v_key text;
-    v_balance numeric(18, 8);
-    v_new_balance numeric(18, 8);
+    v_row public.saldos_oro;
+    v_new_credito numeric(18, 8);
+    v_new_oro numeric(18, 8);
+    v_new_sim numeric(18, 8);
+    v_new_withdrawable numeric(18, 8);
     v_calc_usd numeric(12, 2);
     v_processed integer := 0;
     v_skipped integer := 0;
@@ -532,11 +608,11 @@ BEGIN
     END IF;
 
     IF v_op NOT IN ('credit', 'debit') THEN
-        RAISE EXCEPTION 'Operación inválida (%). Usa credit o debit.', p_operation;
+        RAISE EXCEPTION 'Operacion invalida (%). Usa credit o debit.', p_operation;
     END IF;
 
     IF v_mode NOT IN ('credito_interno', 'oro_custodiado', 'simulado') THEN
-        RAISE EXCEPTION 'Modo de activo inválido (%).', p_asset_mode;
+        RAISE EXCEPTION 'Modo de activo invalido (%).', p_asset_mode;
     END IF;
 
     IF v_reason IS NULL THEN
@@ -544,7 +620,7 @@ BEGIN
     END IF;
 
     IF array_length(p_usuario_ids, 1) IS NULL OR array_length(p_usuario_ids, 1) = 0 THEN
-        RAISE EXCEPTION 'La lista de usuarios no puede estar vacía.';
+        RAISE EXCEPTION 'La lista de usuarios no puede estar vacia.';
     END IF;
 
     IF coalesce(p_monto_xaut, 0) <= 0 OR coalesce(p_precio_pivote, 0) <= 0 THEN
@@ -561,51 +637,78 @@ BEGIN
             CONTINUE;
         END IF;
 
+        INSERT INTO public.saldos_oro (usuario_id, balance_xaut, balance_credito_interno, balance_oro_custodiado, balance_simulado, asset_mode, updated_at)
+        VALUES (u_id, 0, 0, 0, 0, 'credito_interno', now())
+        ON CONFLICT (usuario_id) DO NOTHING;
+
+        SELECT * INTO v_row
+          FROM public.saldos_oro
+         WHERE usuario_id = u_id
+         FOR UPDATE;
+
+        v_new_credito := v_row.balance_credito_interno;
+        v_new_oro := v_row.balance_oro_custodiado;
+        v_new_sim := v_row.balance_simulado;
+
         IF v_op = 'credit' THEN
-            INSERT INTO public.saldos_oro (usuario_id, balance_xaut, asset_mode, updated_at)
-            VALUES (u_id, p_monto_xaut, v_mode, now())
-            ON CONFLICT (usuario_id)
-            DO UPDATE SET
-                balance_xaut = public.saldos_oro.balance_xaut + EXCLUDED.balance_xaut,
-                asset_mode = v_mode,
-                updated_at = now()
-            RETURNING balance_xaut INTO v_new_balance;
-
-            INSERT INTO public.historial_oro (
-                usuario_id, tipo, movement_type, monto_usd, monto_xaut, delta_xaut,
-                precio_pivote_xaut, asset_mode, actor_id, reason, idempotency_key, reference_code, fecha
-            ) VALUES (
-                u_id, 'airdrop_mensual', 'ajuste_admin_credito', v_calc_usd, p_monto_xaut, p_monto_xaut,
-                p_precio_pivote, v_mode, v_admin_id, v_reason, v_key, 'ADM-' || left(md5(v_key), 8), now()
-            );
-        ELSE
-            SELECT balance_xaut INTO v_balance
-              FROM public.saldos_oro
-             WHERE usuario_id = u_id
-             FOR UPDATE;
-
-            IF v_balance IS NULL OR v_balance < p_monto_xaut THEN
-                RAISE EXCEPTION 'Fondos insuficientes para debitar % XAUt del usuario %.', p_monto_xaut, u_id;
+            IF v_mode = 'credito_interno' THEN
+                v_new_credito := v_new_credito + p_monto_xaut;
+            ELSIF v_mode = 'oro_custodiado' THEN
+                v_new_oro := v_new_oro + p_monto_xaut;
+            ELSE
+                v_new_sim := v_new_sim + p_monto_xaut;
             END IF;
-
-            v_new_balance := v_balance - p_monto_xaut;
-
-            UPDATE public.saldos_oro
-               SET balance_xaut = v_new_balance,
-                   updated_at = now()
-             WHERE usuario_id = u_id;
-
-            INSERT INTO public.historial_oro (
-                usuario_id, tipo, movement_type, monto_usd, monto_xaut, delta_xaut,
-                precio_pivote_xaut, asset_mode, actor_id, reason, idempotency_key, reference_code, fecha
-            ) VALUES (
-                u_id, 'canje', 'ajuste_admin_debito', v_calc_usd, p_monto_xaut, -p_monto_xaut,
-                p_precio_pivote, v_mode, v_admin_id, v_reason, v_key, 'ADM-' || left(md5(v_key), 8), now()
-            );
+        ELSE
+            IF v_mode = 'credito_interno' THEN
+                IF v_new_credito < p_monto_xaut THEN
+                    RAISE EXCEPTION 'Fondos insuficientes en credito_interno (% XAUt) para debitar % XAUt del usuario %.', v_new_credito, p_monto_xaut, u_id;
+                END IF;
+                v_new_credito := v_new_credito - p_monto_xaut;
+            ELSIF v_mode = 'oro_custodiado' THEN
+                IF v_new_oro < p_monto_xaut THEN
+                    RAISE EXCEPTION 'Fondos insuficientes en oro_custodiado (% XAUt) para debitar % XAUt del usuario %.', v_new_oro, p_monto_xaut, u_id;
+                END IF;
+                v_new_oro := v_new_oro - p_monto_xaut;
+            ELSE
+                IF v_new_sim < p_monto_xaut THEN
+                    RAISE EXCEPTION 'Fondos insuficientes en simulado (% XAUt) para debitar % XAUt del usuario %.', v_new_sim, p_monto_xaut, u_id;
+                END IF;
+                v_new_sim := v_new_sim - p_monto_xaut;
+            END IF;
         END IF;
 
+        v_new_withdrawable := v_new_credito + v_new_oro;
+
+        UPDATE public.saldos_oro
+           SET balance_credito_interno = v_new_credito,
+               balance_oro_custodiado = v_new_oro,
+               balance_simulado = v_new_sim,
+               balance_xaut = v_new_withdrawable,
+               asset_mode = public.derive_primary_xaut_asset_mode(v_new_credito, v_new_oro, v_new_sim),
+               updated_at = now()
+         WHERE usuario_id = u_id;
+
+        INSERT INTO public.historial_oro (
+            usuario_id, tipo, movement_type, monto_usd, monto_xaut, delta_xaut,
+            precio_pivote_xaut, asset_mode, actor_id, reason, idempotency_key, reference_code, fecha
+        ) VALUES (
+            u_id,
+            CASE WHEN v_op = 'credit' THEN 'airdrop_mensual' ELSE 'canje' END,
+            CASE WHEN v_op = 'credit' THEN 'ajuste_admin_credito' ELSE 'ajuste_admin_debito' END,
+            v_calc_usd,
+            p_monto_xaut,
+            CASE WHEN v_op = 'credit' THEN p_monto_xaut ELSE -p_monto_xaut END,
+            p_precio_pivote,
+            v_mode,
+            v_admin_id,
+            v_reason,
+            v_key,
+            'ADM-' || left(md5(v_key), 8),
+            now()
+        );
+
         UPDATE public.profiles
-           SET usdt_balance = v_new_balance
+           SET usdt_balance = v_new_withdrawable
          WHERE id = u_id;
 
         v_processed := v_processed + 1;
@@ -625,11 +728,164 @@ $$;
 REVOKE ALL ON FUNCTION public.admin_adjust_xaut_wallet(text, text, uuid[], numeric, numeric, text, text) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.admin_adjust_xaut_wallet(text, text, uuid[], numeric, numeric, text, text) TO authenticated;
 
--- 8. RPCs ATÓMICOS PARA USUARIOS AUTENTICADOS (TASAS EXCLUSIVAS DE SERVIDOR + BLOQUEO DE SALDOS SIMULADOS)
+-- 8. ORÁCULO VERIFICADO EN SERVIDOR + BLOQUEO POR COTIZACIÓN VENCIDA + P2P/RETIROS SEGREGADOS
+CREATE OR REPLACE FUNCTION public.get_xaut_market_rate_status()
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY INVOKER
+SET search_path = public
+AS $$
+DECLARE
+    v_rate public.wallet_market_rates;
+    v_now timestamptz := now();
+    v_age_seconds integer;
+    v_is_fresh boolean := false;
+    v_reason text := NULL;
+BEGIN
+    SELECT * INTO v_rate
+      FROM public.wallet_market_rates
+     WHERE id = 'xaut_gtq';
+
+    IF NOT FOUND THEN
+        RETURN jsonb_build_object(
+            'available', false,
+            'is_fresh', false,
+            'withdrawals_allowed', false,
+            'block_reason', 'No existe cotizacion oficial configurada en el servidor.'
+        );
+    END IF;
+
+    IF v_rate.fetched_at IS NOT NULL THEN
+        v_age_seconds := greatest(0, floor(extract(epoch FROM (v_now - v_rate.fetched_at)))::integer);
+    END IF;
+
+    IF v_rate.is_active IS NOT TRUE THEN
+        v_reason := 'Cotizacion oficial desactivada por administracion.';
+    ELSIF v_rate.is_live_verified IS NOT TRUE OR v_rate.fetched_at IS NULL OR v_rate.expires_at IS NULL THEN
+        v_reason := 'Los valores iniciales no son una cotizacion en vivo verificada.';
+    ELSIF v_rate.expires_at <= v_now OR (v_now - v_rate.fetched_at) > make_interval(secs => v_rate.max_age_seconds) THEN
+        v_reason := 'La cotizacion oficial de XAUt/GTQ esta vencida; sincroniza desde fuentes verificadas.';
+    ELSIF coalesce(v_rate.xaut_price_usd, 0) <= 0 OR coalesce(v_rate.exchange_rate_gtq, 0) <= 0 THEN
+        v_reason := 'Cotizacion oficial invalida en el servidor.';
+    ELSE
+        v_is_fresh := true;
+    END IF;
+
+    RETURN jsonb_build_object(
+        'available', true,
+        'is_fresh', v_is_fresh,
+        'withdrawals_allowed', v_is_fresh,
+        'xaut_price_usd', v_rate.xaut_price_usd,
+        'exchange_rate_gtq', v_rate.exchange_rate_gtq,
+        'is_active', v_rate.is_active,
+        'is_live_verified', v_rate.is_live_verified,
+        'source', v_rate.source,
+        'xaut_source', v_rate.xaut_source,
+        'fx_source', v_rate.fx_source,
+        'fetched_at', v_rate.fetched_at,
+        'expires_at', v_rate.expires_at,
+        'max_age_seconds', v_rate.max_age_seconds,
+        'age_seconds', v_age_seconds,
+        'last_error', v_rate.last_error,
+        'block_reason', v_reason
+    );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.get_xaut_market_rate_status() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.get_xaut_market_rate_status() TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.record_verified_xaut_market_rates(
+    p_xaut_price_usd numeric,
+    p_exchange_rate_gtq numeric,
+    p_xaut_source text,
+    p_fx_source text,
+    p_max_age_seconds integer DEFAULT 900
+)
+RETURNS public.wallet_market_rates
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_now timestamptz := now();
+    v_ttl integer := greatest(60, least(coalesce(p_max_age_seconds, 900), 3600));
+    v_row public.wallet_market_rates;
+BEGIN
+    IF current_user NOT IN ('postgres', 'service_role', 'supabase_admin') OR (SELECT auth.uid()) IS NOT NULL THEN
+        RAISE EXCEPTION 'Acceso denegado: solo el oraculo del servidor puede registrar cotizaciones verificadas en vivo.';
+    END IF;
+
+    IF coalesce(p_xaut_price_usd, 0) < 500 OR p_xaut_price_usd > 50000 THEN
+        RAISE EXCEPTION 'Precio XAUt fuera de rango verificado (%).', p_xaut_price_usd;
+    END IF;
+
+    IF coalesce(p_exchange_rate_gtq, 0) < 5.0 OR p_exchange_rate_gtq > 15.0 THEN
+        RAISE EXCEPTION 'Tipo de cambio USD/GTQ fuera de rango verificado (%).', p_exchange_rate_gtq;
+    END IF;
+
+    IF coalesce(trim(p_xaut_source), '') = '' OR coalesce(trim(p_fx_source), '') = '' THEN
+        RAISE EXCEPTION 'Se requieren identificadores de fuente verificada para XAUt y USD/GTQ.';
+    END IF;
+
+    INSERT INTO public.wallet_market_rates (
+        id, xaut_price_usd, exchange_rate_gtq, is_active, is_live_verified,
+        max_age_seconds, fetched_at, expires_at, source, xaut_source, fx_source, last_error, updated_at, updated_by
+    ) VALUES (
+        'xaut_gtq', round(p_xaut_price_usd, 2), round(p_exchange_rate_gtq, 4), true, true,
+        v_ttl, v_now, v_now + make_interval(secs => v_ttl), 'verified_edge_oracle',
+        trim(p_xaut_source), trim(p_fx_source), NULL, v_now, NULL
+    )
+    ON CONFLICT (id)
+    DO UPDATE SET
+        xaut_price_usd = EXCLUDED.xaut_price_usd,
+        exchange_rate_gtq = EXCLUDED.exchange_rate_gtq,
+        is_active = true,
+        is_live_verified = true,
+        max_age_seconds = EXCLUDED.max_age_seconds,
+        fetched_at = EXCLUDED.fetched_at,
+        expires_at = EXCLUDED.expires_at,
+        source = EXCLUDED.source,
+        xaut_source = EXCLUDED.xaut_source,
+        fx_source = EXCLUDED.fx_source,
+        last_error = NULL,
+        updated_at = v_now,
+        updated_by = NULL
+    RETURNING * INTO v_row;
+
+    RETURN v_row;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.record_verified_xaut_market_rates(numeric, numeric, text, text, integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.record_verified_xaut_market_rates(numeric, numeric, text, text, integer) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.record_xaut_market_rate_sync_error(p_error text)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+    IF current_user NOT IN ('postgres', 'service_role', 'supabase_admin') OR (SELECT auth.uid()) IS NOT NULL THEN
+        RAISE EXCEPTION 'Acceso denegado: solo el oraculo del servidor puede registrar errores de sincronizacion.';
+    END IF;
+
+    UPDATE public.wallet_market_rates
+       SET last_error = left(coalesce(nullif(trim(p_error), ''), 'Error al sincronizar cotizaciones verificadas'), 400),
+           updated_at = now()
+     WHERE id = 'xaut_gtq';
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.record_xaut_market_rate_sync_error(text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.record_xaut_market_rate_sync_error(text) TO service_role;
+
 CREATE OR REPLACE FUNCTION public.set_official_xaut_market_rates(
     p_xaut_price_usd numeric,
     p_exchange_rate_gtq numeric,
-    p_source text DEFAULT 'valor_gt_admin_verified'
+    p_source text DEFAULT 'valor_gt_admin_manual'
 )
 RETURNS public.wallet_market_rates
 LANGUAGE plpgsql
@@ -640,7 +896,7 @@ DECLARE
     v_row public.wallet_market_rates;
 BEGIN
     IF NOT public.is_valorgt_admin() THEN
-        RAISE EXCEPTION 'Acceso denegado: solo un administrador autorizado puede actualizar las tasas oficiales.';
+        RAISE EXCEPTION 'Acceso denegado: solo un administrador autorizado puede actualizar las tasas de referencia.';
     END IF;
 
     IF coalesce(p_xaut_price_usd, 0) <= 0 OR p_xaut_price_usd > 50000 THEN
@@ -651,14 +907,26 @@ BEGIN
         RAISE EXCEPTION 'Tipo de cambio GTQ fuera de rango permitido.';
     END IF;
 
-    INSERT INTO public.wallet_market_rates (id, xaut_price_usd, exchange_rate_gtq, is_active, source, updated_at, updated_by)
-    VALUES ('xaut_gtq', round(p_xaut_price_usd, 2), round(p_exchange_rate_gtq, 4), true, coalesce(nullif(trim(p_source), ''), 'valor_gt_admin_verified'), now(), (SELECT auth.uid()))
+    INSERT INTO public.wallet_market_rates (
+        id, xaut_price_usd, exchange_rate_gtq, is_active, is_live_verified,
+        fetched_at, expires_at, source, last_error, updated_at, updated_by
+    )
+    VALUES (
+        'xaut_gtq', round(p_xaut_price_usd, 2), round(p_exchange_rate_gtq, 4), true, false,
+        NULL, NULL, coalesce(nullif(trim(p_source), ''), 'valor_gt_admin_manual'),
+        'Tasa manual administrativa no verificada por oraculo en vivo; retiros bloqueados hasta sincronizar fuentes verificadas.',
+        now(), (SELECT auth.uid())
+    )
     ON CONFLICT (id)
     DO UPDATE SET
         xaut_price_usd = EXCLUDED.xaut_price_usd,
         exchange_rate_gtq = EXCLUDED.exchange_rate_gtq,
         is_active = true,
+        is_live_verified = false,
+        fetched_at = NULL,
+        expires_at = NULL,
         source = EXCLUDED.source,
+        last_error = EXCLUDED.last_error,
         updated_at = now(),
         updated_by = (SELECT auth.uid())
     RETURNING * INTO v_row;
@@ -670,12 +938,11 @@ $$;
 REVOKE ALL ON FUNCTION public.set_official_xaut_market_rates(numeric, numeric, text) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.set_official_xaut_market_rates(numeric, numeric, text) TO authenticated;
 
-CREATE OR REPLACE FUNCTION public.transfer_xaut_p2p(
+CREATE OR REPLACE FUNCTION public.transfer_xaut_p2p_by_mode(
     p_idempotency_key text,
     p_receiver_email text,
     p_amount_xaut numeric,
-    p_xaut_price_usd numeric DEFAULT NULL,
-    p_exchange_rate numeric DEFAULT NULL
+    p_asset_mode text DEFAULT 'credito_interno'
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -684,14 +951,21 @@ SET search_path = public
 AS $$
 DECLARE
     v_sender_id uuid := (SELECT auth.uid());
+    v_mode text := lower(trim(coalesce(p_asset_mode, 'credito_interno')));
     v_sender record;
     v_receiver record;
     v_rate public.wallet_market_rates;
     v_existing public.transactions;
     v_first_id uuid;
     v_second_id uuid;
-    v_sender_bal numeric(18, 8);
-    v_sender_mode text;
+    v_srow public.saldos_oro;
+    v_rrow public.saldos_oro;
+    v_s_credito numeric(18, 8);
+    v_s_oro numeric(18, 8);
+    v_s_sim numeric(18, 8);
+    v_r_credito numeric(18, 8);
+    v_r_oro numeric(18, 8);
+    v_r_sim numeric(18, 8);
     v_new_sender_bal numeric(18, 8);
     v_new_receiver_bal numeric(18, 8);
     v_ref text;
@@ -709,6 +983,14 @@ BEGIN
         RAISE EXCEPTION 'El monto a transferir debe ser mayor a cero.';
     END IF;
 
+    IF v_mode = 'simulado' THEN
+        RAISE EXCEPTION 'Operacion rechazada: un saldo simulado no puede transferirse a otra cuenta.';
+    END IF;
+
+    IF v_mode NOT IN ('credito_interno', 'oro_custodiado') THEN
+        RAISE EXCEPTION 'Tipo de saldo invalido para transferencia P2P (%).', p_asset_mode;
+    END IF;
+
     SELECT * INTO v_existing FROM public.transactions WHERE idempotency_key = trim(p_idempotency_key);
     IF FOUND THEN
         IF v_existing.sender_id IS DISTINCT FROM v_sender_id THEN
@@ -720,6 +1002,7 @@ BEGIN
             'amount_xaut', v_existing.amount,
             'receiver_email', v_existing.receiver_email,
             'new_balance_xaut', v_new_sender_bal,
+            'asset_mode', v_existing.asset_mode,
             'already_processed', true
         );
     END IF;
@@ -744,8 +1027,10 @@ BEGIN
         RAISE EXCEPTION 'No puedes transferirte fondos a ti mismo.';
     END IF;
 
-    INSERT INTO public.saldos_oro (usuario_id, balance_xaut, asset_mode, updated_at)
-    VALUES (v_sender_id, 0, 'credito_interno', now()), (v_receiver.id, 0, 'credito_interno', now())
+    INSERT INTO public.saldos_oro (usuario_id, balance_xaut, balance_credito_interno, balance_oro_custodiado, balance_simulado, asset_mode, updated_at)
+    VALUES
+        (v_sender_id, 0, 0, 0, 0, 'credito_interno', now()),
+        (v_receiver.id, 0, 0, 0, 0, 'credito_interno', now())
     ON CONFLICT (usuario_id) DO NOTHING;
 
     IF v_sender_id < v_receiver.id THEN
@@ -757,24 +1042,59 @@ BEGIN
     PERFORM 1 FROM public.saldos_oro WHERE usuario_id = v_first_id FOR UPDATE;
     PERFORM 1 FROM public.saldos_oro WHERE usuario_id = v_second_id FOR UPDATE;
 
-    SELECT balance_xaut, asset_mode INTO v_sender_bal, v_sender_mode
-      FROM public.saldos_oro WHERE usuario_id = v_sender_id;
+    SELECT * INTO v_srow FROM public.saldos_oro WHERE usuario_id = v_sender_id;
+    SELECT * INTO v_rrow FROM public.saldos_oro WHERE usuario_id = v_receiver.id;
 
-    IF lower(coalesce(v_sender_mode, 'simulado')) = 'simulado' THEN
-        RAISE EXCEPTION 'Operacion rechazada: un saldo simulado no puede transferirse a otra cuenta.';
+    v_s_credito := v_srow.balance_credito_interno;
+    v_s_oro := v_srow.balance_oro_custodiado;
+    v_s_sim := v_srow.balance_simulado;
+
+    v_r_credito := v_rrow.balance_credito_interno;
+    v_r_oro := v_rrow.balance_oro_custodiado;
+    v_r_sim := v_rrow.balance_simulado;
+
+    IF v_mode = 'credito_interno' THEN
+        IF v_s_credito < p_amount_xaut THEN
+            IF v_s_credito = 0 AND v_s_oro = 0 AND v_s_sim > 0 THEN
+                RAISE EXCEPTION 'Operacion rechazada: un saldo simulado no puede transferirse a otra cuenta.';
+            END IF;
+            RAISE EXCEPTION 'Fondos insuficientes en credito_interno: disponible % XAUt, solicitado % XAUt.', v_s_credito, p_amount_xaut;
+        END IF;
+        v_s_credito := v_s_credito - p_amount_xaut;
+        v_r_credito := v_r_credito + p_amount_xaut;
+    ELSE
+        IF v_s_oro < p_amount_xaut THEN
+            IF v_s_credito = 0 AND v_s_oro = 0 AND v_s_sim > 0 THEN
+                RAISE EXCEPTION 'Operacion rechazada: un saldo simulado no puede transferirse a otra cuenta.';
+            END IF;
+            RAISE EXCEPTION 'Fondos insuficientes en oro_custodiado: disponible % XAUt, solicitado % XAUt.', v_s_oro, p_amount_xaut;
+        END IF;
+        v_s_oro := v_s_oro - p_amount_xaut;
+        v_r_oro := v_r_oro + p_amount_xaut;
     END IF;
 
-    IF v_sender_bal < p_amount_xaut THEN
-        RAISE EXCEPTION 'Fondos insuficientes: saldo disponible % XAUt, monto solicitado % XAUt.', v_sender_bal, p_amount_xaut;
-    END IF;
-
-    v_new_sender_bal := v_sender_bal - p_amount_xaut;
+    v_new_sender_bal := v_s_credito + v_s_oro;
+    v_new_receiver_bal := v_r_credito + v_r_oro;
     v_usd := round(p_amount_xaut * v_rate.xaut_price_usd, 2);
     v_ref := 'VGT-P2P-' || upper(substr(md5(trim(p_idempotency_key) || v_sender_id::text), 1, 10));
 
-    UPDATE public.saldos_oro SET balance_xaut = v_new_sender_bal, updated_at = now() WHERE usuario_id = v_sender_id;
-    UPDATE public.saldos_oro SET balance_xaut = balance_xaut + p_amount_xaut, updated_at = now()
-     WHERE usuario_id = v_receiver.id RETURNING balance_xaut INTO v_new_receiver_bal;
+    UPDATE public.saldos_oro
+       SET balance_credito_interno = v_s_credito,
+           balance_oro_custodiado = v_s_oro,
+           balance_simulado = v_s_sim,
+           balance_xaut = v_new_sender_bal,
+           asset_mode = public.derive_primary_xaut_asset_mode(v_s_credito, v_s_oro, v_s_sim),
+           updated_at = now()
+     WHERE usuario_id = v_sender_id;
+
+    UPDATE public.saldos_oro
+       SET balance_credito_interno = v_r_credito,
+           balance_oro_custodiado = v_r_oro,
+           balance_simulado = v_r_sim,
+           balance_xaut = v_new_receiver_bal,
+           asset_mode = public.derive_primary_xaut_asset_mode(v_r_credito, v_r_oro, v_r_sim),
+           updated_at = now()
+     WHERE usuario_id = v_receiver.id;
 
     PERFORM set_config('valorgt.trusted_wallet_rpc', '1', true);
     UPDATE public.profiles SET usdt_balance = v_new_sender_bal WHERE id = v_sender_id;
@@ -786,11 +1106,11 @@ BEGIN
         asset_mode, actor_id, counterparty_id, reason, idempotency_key, reference_code, fecha
     ) VALUES (
         v_sender_id, 'canje', 'transferencia_enviada', v_usd, p_amount_xaut, -p_amount_xaut, v_rate.xaut_price_usd,
-        v_sender_mode, v_sender_id, v_receiver.id, 'Transferencia interna P2P enviada a ' || v_receiver.email,
+        v_mode, v_sender_id, v_receiver.id, 'Transferencia interna P2P (' || v_mode || ') enviada a ' || v_receiver.email,
         trim(p_idempotency_key) || ':out', v_ref, now()
     ), (
         v_receiver.id, 'airdrop_mensual', 'transferencia_recibida', v_usd, p_amount_xaut, p_amount_xaut, v_rate.xaut_price_usd,
-        v_sender_mode, v_sender_id, v_sender_id, 'Transferencia interna P2P recibida de ' || coalesce(v_sender.email, ''),
+        v_mode, v_sender_id, v_sender_id, 'Transferencia interna P2P (' || v_mode || ') recibida de ' || coalesce(v_sender.email, ''),
         trim(p_idempotency_key) || ':in', v_ref, now()
     );
 
@@ -799,7 +1119,7 @@ BEGIN
         xaut_price, exchange_rate, idempotency_key, asset_mode, created_at
     ) VALUES (
         v_sender_id, v_receiver.id, coalesce(v_sender.email, ''), v_receiver.email, p_amount_xaut, v_ref,
-        v_rate.xaut_price_usd, v_rate.exchange_rate_gtq, trim(p_idempotency_key), v_sender_mode, now()
+        v_rate.xaut_price_usd, v_rate.exchange_rate_gtq, trim(p_idempotency_key), v_mode, now()
     );
 
     RETURN jsonb_build_object(
@@ -808,25 +1128,62 @@ BEGIN
         'receiver_email', v_receiver.email,
         'receiver_name', v_receiver.name,
         'new_balance_xaut', v_new_sender_bal,
+        'new_balance_credito_interno', v_s_credito,
+        'new_balance_oro_custodiado', v_s_oro,
+        'new_balance_simulado', v_s_sim,
         'xaut_price_usd', v_rate.xaut_price_usd,
         'exchange_rate_gtq', v_rate.exchange_rate_gtq,
-        'asset_mode', v_sender_mode,
+        'asset_mode', v_mode,
         'already_processed', false
     );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.transfer_xaut_p2p_by_mode(text, text, numeric, text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.transfer_xaut_p2p_by_mode(text, text, numeric, text) TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.transfer_xaut_p2p(
+    p_idempotency_key text,
+    p_receiver_email text,
+    p_amount_xaut numeric,
+    p_xaut_price_usd numeric DEFAULT NULL,
+    p_exchange_rate numeric DEFAULT NULL
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_sender_id uuid := (SELECT auth.uid());
+    v_srow public.saldos_oro;
+    v_selected_mode text := 'credito_interno';
+BEGIN
+    SELECT * INTO v_srow FROM public.saldos_oro WHERE usuario_id = v_sender_id;
+    IF FOUND THEN
+        IF v_srow.balance_credito_interno > 0 THEN
+            v_selected_mode := 'credito_interno';
+        ELSIF v_srow.balance_oro_custodiado > 0 THEN
+            v_selected_mode := 'oro_custodiado';
+        ELSIF v_srow.balance_simulado > 0 THEN
+            v_selected_mode := 'simulado';
+        END IF;
+    END IF;
+
+    RETURN public.transfer_xaut_p2p_by_mode(p_idempotency_key, p_receiver_email, p_amount_xaut, v_selected_mode);
 END;
 $$;
 
 REVOKE ALL ON FUNCTION public.transfer_xaut_p2p(text, text, numeric, numeric, numeric) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.transfer_xaut_p2p(text, text, numeric, numeric, numeric) TO authenticated;
 
-CREATE OR REPLACE FUNCTION public.request_xaut_withdrawal(
+CREATE OR REPLACE FUNCTION public.request_xaut_withdrawal_by_mode(
     p_idempotency_key text,
     p_amount_xaut numeric,
     p_bank_name text,
     p_account_number text,
     p_account_type text,
-    p_xaut_price_usd numeric DEFAULT NULL,
-    p_exchange_rate numeric DEFAULT NULL
+    p_asset_mode text DEFAULT 'credito_interno'
 )
 RETURNS public.withdrawal_requests
 LANGUAGE plpgsql
@@ -835,10 +1192,13 @@ SET search_path = public
 AS $$
 DECLARE
     v_uid uuid := (SELECT auth.uid());
+    v_mode text := lower(trim(coalesce(p_asset_mode, 'credito_interno')));
     v_existing public.withdrawal_requests;
     v_rate public.wallet_market_rates;
-    v_bal numeric(18, 8);
-    v_mode text;
+    v_row public.saldos_oro;
+    v_new_credito numeric(18, 8);
+    v_new_oro numeric(18, 8);
+    v_new_sim numeric(18, 8);
     v_new_bal numeric(18, 8);
     v_gross_usd numeric(12, 2);
     v_gross_gtq numeric(12, 2);
@@ -847,6 +1207,7 @@ DECLARE
     v_acc text := trim(coalesce(p_account_number, ''));
     v_masked text;
     v_ref text;
+    v_rate_source text;
     v_result public.withdrawal_requests;
 BEGIN
     IF v_uid IS NULL THEN
@@ -865,6 +1226,14 @@ BEGIN
         RETURN v_existing;
     END IF;
 
+    IF v_mode = 'simulado' THEN
+        RAISE EXCEPTION 'Operacion rechazada: un saldo simulado no puede retirarse a cuenta bancaria.';
+    END IF;
+
+    IF v_mode NOT IN ('credito_interno', 'oro_custodiado') THEN
+        RAISE EXCEPTION 'Tipo de saldo invalido para retiro bancario (%).', p_asset_mode;
+    END IF;
+
     IF coalesce(p_amount_xaut, 0) <= 0 THEN
         RAISE EXCEPTION 'El monto XAUt a retirar debe ser mayor a cero.';
     END IF;
@@ -875,24 +1244,50 @@ BEGIN
 
     SELECT * INTO v_rate
       FROM public.wallet_market_rates
-     WHERE id = 'xaut_gtq'
-       AND is_active = true;
+     WHERE id = 'xaut_gtq';
 
-    IF NOT FOUND OR v_rate.xaut_price_usd <= 0 OR v_rate.exchange_rate_gtq <= 0 THEN
-        RAISE EXCEPTION 'Las tasas oficiales de liquidacion no estan disponibles en el servidor. Intenta mas tarde.';
+    IF NOT FOUND
+       OR v_rate.is_active IS NOT TRUE
+       OR v_rate.is_live_verified IS NOT TRUE
+       OR v_rate.xaut_price_usd <= 0
+       OR v_rate.exchange_rate_gtq <= 0
+       OR v_rate.fetched_at IS NULL
+       OR v_rate.expires_at IS NULL
+       OR v_rate.expires_at <= now()
+       OR (now() - v_rate.fetched_at) > make_interval(secs => v_rate.max_age_seconds)
+    THEN
+        RAISE EXCEPTION 'Retiros bloqueados: la cotizacion oficial XAUt/GTQ esta vencida o no verificada en vivo desde fuentes del servidor.';
     END IF;
 
-    SELECT balance_xaut, asset_mode INTO v_bal, v_mode
+    SELECT * INTO v_row
       FROM public.saldos_oro
      WHERE usuario_id = v_uid
      FOR UPDATE;
 
-    IF lower(coalesce(v_mode, 'simulado')) = 'simulado' OR lower(coalesce(v_mode, '')) NOT IN ('credito_interno', 'oro_custodiado') THEN
-        RAISE EXCEPTION 'Operacion rechazada: un saldo simulado o no verificable no puede retirarse a cuenta bancaria.';
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Fondos insuficientes: no tienes saldo real disponible para retirar.';
     END IF;
 
-    IF v_bal IS NULL OR v_bal < p_amount_xaut THEN
-        RAISE EXCEPTION 'Fondos insuficientes: saldo disponible % XAUt, solicitado % XAUt.', coalesce(v_bal, 0), p_amount_xaut;
+    v_new_credito := v_row.balance_credito_interno;
+    v_new_oro := v_row.balance_oro_custodiado;
+    v_new_sim := v_row.balance_simulado;
+
+    IF v_mode = 'credito_interno' THEN
+        IF v_new_credito < p_amount_xaut THEN
+            IF v_new_credito = 0 AND v_new_oro = 0 AND v_new_sim > 0 THEN
+                RAISE EXCEPTION 'Operacion rechazada: un saldo simulado no puede retirarse a cuenta bancaria.';
+            END IF;
+            RAISE EXCEPTION 'Fondos insuficientes en credito_interno: disponible % XAUt, solicitado % XAUt.', v_new_credito, p_amount_xaut;
+        END IF;
+        v_new_credito := v_new_credito - p_amount_xaut;
+    ELSE
+        IF v_new_oro < p_amount_xaut THEN
+            IF v_new_credito = 0 AND v_new_oro = 0 AND v_new_sim > 0 THEN
+                RAISE EXCEPTION 'Operacion rechazada: un saldo simulado no puede retirarse a cuenta bancaria.';
+            END IF;
+            RAISE EXCEPTION 'Fondos insuficientes en oro_custodiado: disponible % XAUt, solicitado % XAUt.', v_new_oro, p_amount_xaut;
+        END IF;
+        v_new_oro := v_new_oro - p_amount_xaut;
     END IF;
 
     v_gross_usd := round(p_amount_xaut * v_rate.xaut_price_usd, 2);
@@ -904,11 +1299,19 @@ BEGIN
         RAISE EXCEPTION 'Retiro minimo no alcanzado: el monto neto (Q%) calculado con tasa oficial del servidor debe ser al menos Q100.00.', v_net_gtq;
     END IF;
 
-    v_new_bal := v_bal - p_amount_xaut;
+    v_new_bal := v_new_credito + v_new_oro;
     v_masked := '****' || right(v_acc, 4);
     v_ref := 'WTH-' || upper(substr(md5(trim(p_idempotency_key) || v_uid::text), 1, 8));
+    v_rate_source := v_rate.source || ':' || coalesce(v_rate.xaut_source, 'xaut') || '+' || coalesce(v_rate.fx_source, 'fx');
 
-    UPDATE public.saldos_oro SET balance_xaut = v_new_bal, updated_at = now() WHERE usuario_id = v_uid;
+    UPDATE public.saldos_oro
+       SET balance_credito_interno = v_new_credito,
+           balance_oro_custodiado = v_new_oro,
+           balance_simulado = v_new_sim,
+           balance_xaut = v_new_bal,
+           asset_mode = public.derive_primary_xaut_asset_mode(v_new_credito, v_new_oro, v_new_sim),
+           updated_at = now()
+     WHERE usuario_id = v_uid;
 
     PERFORM set_config('valorgt.trusted_wallet_rpc', '1', true);
     UPDATE public.profiles SET usdt_balance = v_new_bal WHERE id = v_uid;
@@ -919,7 +1322,7 @@ BEGIN
         asset_mode, actor_id, reason, idempotency_key, reference_code, fecha
     ) VALUES (
         v_uid, 'canje', 'retiro_solicitado', v_gross_usd, p_amount_xaut, -p_amount_xaut, v_rate.xaut_price_usd,
-        v_mode, v_uid, 'Solicitud de retiro bancario (' || trim(p_bank_name) || ' ' || v_masked || ')',
+        v_mode, v_uid, 'Solicitud de retiro bancario (' || v_mode || ' - ' || trim(p_bank_name) || ' ' || v_masked || ')',
         trim(p_idempotency_key) || ':wth', v_ref, now()
     );
 
@@ -930,11 +1333,50 @@ BEGIN
     ) VALUES (
         v_ref, v_uid, trim(p_bank_name), v_masked, v_acc, trim(p_account_type),
         p_amount_xaut, v_rate.xaut_price_usd, v_rate.exchange_rate_gtq, v_gross_gtq, v_fee_gtq, v_net_gtq,
-        v_mode, v_rate.source, 'pendiente', trim(p_idempotency_key), now()
+        v_mode, v_rate_source, 'pendiente', trim(p_idempotency_key), now()
     )
     RETURNING * INTO v_result;
 
     RETURN v_result;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.request_xaut_withdrawal_by_mode(text, numeric, text, text, text, text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.request_xaut_withdrawal_by_mode(text, numeric, text, text, text, text) TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.request_xaut_withdrawal(
+    p_idempotency_key text,
+    p_amount_xaut numeric,
+    p_bank_name text,
+    p_account_number text,
+    p_account_type text,
+    p_xaut_price_usd numeric DEFAULT NULL,
+    p_exchange_rate numeric DEFAULT NULL
+)
+RETURNS public.withdrawal_requests
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_uid uuid := (SELECT auth.uid());
+    v_row public.saldos_oro;
+    v_selected_mode text := 'credito_interno';
+BEGIN
+    SELECT * INTO v_row FROM public.saldos_oro WHERE usuario_id = v_uid;
+    IF FOUND THEN
+        IF v_row.balance_credito_interno > 0 THEN
+            v_selected_mode := 'credito_interno';
+        ELSIF v_row.balance_oro_custodiado > 0 THEN
+            v_selected_mode := 'oro_custodiado';
+        ELSIF v_row.balance_simulado > 0 THEN
+            v_selected_mode := 'simulado';
+        END IF;
+    END IF;
+
+    RETURN public.request_xaut_withdrawal_by_mode(
+        p_idempotency_key, p_amount_xaut, p_bank_name, p_account_number, p_account_type, v_selected_mode
+    );
 END;
 $$;
 
@@ -954,6 +1396,10 @@ AS $$
 DECLARE
     v_admin_id uuid := (SELECT auth.uid());
     v_wth public.withdrawal_requests;
+    v_srow public.saldos_oro;
+    v_new_credito numeric(18, 8);
+    v_new_oro numeric(18, 8);
+    v_new_sim numeric(18, 8);
     v_new_bal numeric(18, 8);
     v_now timestamptz := now();
 BEGIN
@@ -986,11 +1432,27 @@ BEGIN
         RETURN jsonb_build_object('id', v_wth.id, 'status', 'pagado', 'already_processed', false, 'reviewed_at', v_now);
     END IF;
 
+    SELECT * INTO v_srow FROM public.saldos_oro WHERE usuario_id = v_wth.usuario_id FOR UPDATE;
+    v_new_credito := coalesce(v_srow.balance_credito_interno, 0);
+    v_new_oro := coalesce(v_srow.balance_oro_custodiado, 0);
+    v_new_sim := coalesce(v_srow.balance_simulado, 0);
+
+    IF v_wth.asset_mode = 'oro_custodiado' THEN
+        v_new_oro := v_new_oro + v_wth.amount_xaut;
+    ELSE
+        v_new_credito := v_new_credito + v_wth.amount_xaut;
+    END IF;
+
+    v_new_bal := v_new_credito + v_new_oro;
+
     UPDATE public.saldos_oro
-       SET balance_xaut = balance_xaut + v_wth.amount_xaut,
+       SET balance_credito_interno = v_new_credito,
+           balance_oro_custodiado = v_new_oro,
+           balance_simulado = v_new_sim,
+           balance_xaut = v_new_bal,
+           asset_mode = public.derive_primary_xaut_asset_mode(v_new_credito, v_new_oro, v_new_sim),
            updated_at = v_now
-     WHERE usuario_id = v_wth.usuario_id
-     RETURNING balance_xaut INTO v_new_bal;
+     WHERE usuario_id = v_wth.usuario_id;
 
     UPDATE public.profiles SET usdt_balance = v_new_bal WHERE id = v_wth.usuario_id;
 
@@ -1013,8 +1475,13 @@ BEGIN
      WHERE id = p_withdrawal_id;
 
     RETURN jsonb_build_object(
-        'id', v_wth.id, 'status', 'rechazado', 'refunded_xaut', v_wth.amount_xaut,
-        'new_balance_xaut', v_new_bal, 'already_processed', false, 'reviewed_at', v_now
+        'id', v_wth.id,
+        'status', 'rechazado',
+        'asset_mode', v_wth.asset_mode,
+        'refunded_xaut', v_wth.amount_xaut,
+        'new_balance_xaut', v_new_bal,
+        'already_processed', false,
+        'reviewed_at', v_now
     );
 END;
 $$;
@@ -1032,32 +1499,81 @@ AS $$
 DECLARE
     v_uid uuid := (SELECT auth.uid());
     v_bal numeric(18, 8) := 0;
+    v_bal_credito numeric(18, 8) := 0;
+    v_bal_oro numeric(18, 8) := 0;
+    v_bal_sim numeric(18, 8) := 0;
     v_mode text := 'credito_interno';
-    v_ledger_sum numeric(18, 8) := 0;
+    v_ledger_credito numeric(18, 8) := 0;
+    v_ledger_oro numeric(18, 8) := 0;
+    v_ledger_sim numeric(18, 8) := 0;
+    v_ledger_real numeric(18, 8) := 0;
 BEGIN
     IF v_uid IS NULL THEN
         RAISE EXCEPTION 'Autenticacion requerida.';
     END IF;
 
-    SELECT coalesce(balance_xaut, 0), coalesce(asset_mode, 'credito_interno')
-      INTO v_bal, v_mode
+    SELECT
+        coalesce(balance_xaut, 0),
+        coalesce(balance_credito_interno, 0),
+        coalesce(balance_oro_custodiado, 0),
+        coalesce(balance_simulado, 0),
+        coalesce(asset_mode, 'credito_interno')
+      INTO v_bal, v_bal_credito, v_bal_oro, v_bal_sim, v_mode
       FROM public.saldos_oro
      WHERE usuario_id = v_uid;
 
-    SELECT coalesce(sum(coalesce(delta_xaut, CASE WHEN tipo = 'canje' THEN -monto_xaut ELSE monto_xaut END)), 0)
-      INTO v_ledger_sum
+    SELECT
+        coalesce(sum(CASE WHEN asset_mode = 'credito_interno' THEN coalesce(delta_xaut, CASE WHEN tipo = 'canje' THEN -monto_xaut ELSE monto_xaut END) ELSE 0 END), 0),
+        coalesce(sum(CASE WHEN asset_mode = 'oro_custodiado' THEN coalesce(delta_xaut, CASE WHEN tipo = 'canje' THEN -monto_xaut ELSE monto_xaut END) ELSE 0 END), 0),
+        coalesce(sum(CASE WHEN asset_mode = 'simulado' THEN coalesce(delta_xaut, CASE WHEN tipo = 'canje' THEN -monto_xaut ELSE monto_xaut END) ELSE 0 END), 0)
+      INTO v_ledger_credito, v_ledger_oro, v_ledger_sim
       FROM public.historial_oro
      WHERE usuario_id = v_uid;
+
+    v_ledger_real := v_ledger_credito + v_ledger_oro;
 
     RETURN jsonb_build_object(
         'usuario_id', v_uid,
         'balance_xaut', coalesce(v_bal, 0),
-        'ledger_sum_xaut', v_ledger_sum,
-        'reconciled', (coalesce(v_bal, 0) = v_ledger_sum),
-        'asset_mode', coalesce(v_mode, 'credito_interno')
+        'balance_credito_interno', coalesce(v_bal_credito, 0),
+        'balance_oro_custodiado', coalesce(v_bal_oro, 0),
+        'balance_simulado', coalesce(v_bal_sim, 0),
+        'ledger_sum_xaut', v_ledger_real,
+        'ledger_credito_interno', v_ledger_credito,
+        'ledger_oro_custodiado', v_ledger_oro,
+        'ledger_simulado', v_ledger_sim,
+        'reconciled_credito_interno', (coalesce(v_bal_credito, 0) = v_ledger_credito),
+        'reconciled_oro_custodiado', (coalesce(v_bal_oro, 0) = v_ledger_oro),
+        'reconciled_simulado', (coalesce(v_bal_sim, 0) = v_ledger_sim),
+        'reconciled', (
+            coalesce(v_bal_credito, 0) = v_ledger_credito
+            AND coalesce(v_bal_oro, 0) = v_ledger_oro
+            AND coalesce(v_bal_sim, 0) = v_ledger_sim
+        ),
+        'asset_mode', coalesce(v_mode, 'credito_interno'),
+        'market_rate', public.get_xaut_market_rate_status()
     );
 END;
 $$;
 
 REVOKE ALL ON FUNCTION public.get_my_xaut_wallet_summary() FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.get_my_xaut_wallet_summary() TO authenticated;
+
+-- 9. SINCRONIZACIÓN PROGRAMADA DE COTIZACIONES VERIFICADAS (EDGE FUNCTION + PG_CRON)
+-- Desplegar supabase/functions/sync-xaut-market-rates/index.ts y programar cada 10 minutos
+-- (sin hardcodear claves en el repositorio; reemplazar <PROJECT_REF> y <PUBLISHABLE_OR_ANON_JWT>):
+--
+--   CREATE EXTENSION IF NOT EXISTS pg_cron WITH SCHEMA pg_catalog;
+--   CREATE EXTENSION IF NOT EXISTS pg_net WITH SCHEMA extensions;
+--   SELECT cron.schedule(
+--       'sync_xaut_market_rates_every_10m',
+--       '*/10 * * * *',
+--       $$SELECT net.http_post(
+--           url := 'https://<PROJECT_REF>.supabase.co/functions/v1/sync-xaut-market-rates',
+--           headers := jsonb_build_object(
+--               'Content-Type', 'application/json',
+--               'Authorization', 'Bearer <PUBLISHABLE_OR_ANON_JWT>'
+--           ),
+--           body := '{}'::jsonb
+--       );$$
+--   );
