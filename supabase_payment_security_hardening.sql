@@ -1,18 +1,16 @@
 -- ============================================================================
 -- VALORGT AI — ENDURECIMIENTO DE PAGOS, COMPROBANTES PRIVADOS Y RLS (2026)
 -- ============================================================================
--- Ejecutar este script completo en: Supabase Dashboard -> SQL Editor -> Run
--- Es 100% idempotente (puede ejecutarse nuevamente sin destruir datos).
---
 -- Protege:
 -- 1. Comprobantes en bucket privado 'payment-receipts' (solo dueño y admin).
 -- 2. Datos personales en 'profiles' y 'payment_requests' con RLS estricto.
--- 3. Validación de importes oficiales en el servidor (Pro Q235/$30, Premium Q505/$65, Anual -15%).
--- 4. Bloqueo de auto-activación desde el cliente: solo el admin activa membresías.
--- 5. Registro de vigencia (subscription_started_at, subscription_expires_at) y confirmación.
+-- 3. Directorio público mínimo sin PII (get_public_agent_directory) para el catálogo.
+-- 4. Validación de importes oficiales en el servidor (Pro Q235/$30, Premium Q505/$65, Anual -15%).
+-- 5. Bloqueo de auto-activación desde el cliente: solo el admin activa membresías.
+-- 6. Registro de vigencia (subscription_started_at, subscription_expires_at) y confirmación.
 -- ============================================================================
 
--- 1. EXTENSIÓN DE COLUMNAS (IDEMPOTENTE)
+-- 1. EXTENSIÓN DE COLUMNAS E ÍNDICES (IDEMPOTENTE)
 ALTER TABLE public.profiles
     ADD COLUMN IF NOT EXISTS subscription_started_at timestamptz,
     ADD COLUMN IF NOT EXISTS subscription_expires_at timestamptz,
@@ -27,7 +25,14 @@ ALTER TABLE public.payment_requests
     ADD COLUMN IF NOT EXISTS reviewed_by uuid REFERENCES auth.users(id),
     ADD COLUMN IF NOT EXISTS admin_notes text;
 
--- 2. HELPER DE ADMINISTRADOR VALORGT (SECURITY DEFINER)
+CREATE INDEX IF NOT EXISTS idx_payment_requests_client_ts
+    ON public.payment_requests (client_id, "timestamp" DESC);
+
+CREATE INDEX IF NOT EXISTS idx_payment_requests_reviewed_by
+    ON public.payment_requests (reviewed_by)
+    WHERE reviewed_by IS NOT NULL;
+
+-- 2. HELPER DE ADMINISTRADOR VALORGT (SECURITY DEFINER + SEARCH_PATH FIJO)
 CREATE OR REPLACE FUNCTION public.is_valorgt_admin()
 RETURNS boolean
 LANGUAGE plpgsql
@@ -36,28 +41,34 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
+    v_uid uuid := (SELECT auth.uid());
     v_email text;
     v_role text;
 BEGIN
-    IF auth.uid() IS NULL THEN
+    IF v_uid IS NULL THEN
         RETURN false;
     END IF;
 
-    v_email := lower(coalesce(auth.jwt() ->> 'email', ''));
-    IF v_email IN ('admin@valorgt.com', 'sgalindo@valorgt.com', 'valorgt.ai@gmail.com') THEN
+    v_email := lower(coalesce((SELECT auth.jwt()) ->> 'email', ''));
+    IF v_email IN (
+        'admin@valorgt.com',
+        'sgalindo@outlook.com',
+        'sgalindo@valorgt.com',
+        'valorgt.ai@gmail.com'
+    ) THEN
         RETURN true;
     END IF;
 
     SELECT lower(coalesce(role, ''))
       INTO v_role
       FROM public.profiles
-     WHERE id = auth.uid();
+     WHERE id = v_uid;
 
     RETURN v_role = 'admin';
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.is_valorgt_admin() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.is_valorgt_admin() FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.is_valorgt_admin() TO authenticated, service_role;
 
 -- 3. CALCULADORA OFICIAL DE PRECIOS EN EL SERVIDOR (ÚNICA FUENTE DE VERDAD)
@@ -75,6 +86,7 @@ RETURNS TABLE (
 )
 LANGUAGE plpgsql
 IMMUTABLE
+SET search_path = public
 AS $$
 DECLARE
     v_key text := lower(trim(coalesce(p_plan_key, '')));
@@ -145,7 +157,7 @@ ON storage.objects FOR INSERT
 TO authenticated
 WITH CHECK (
     bucket_id = 'payment-receipts'
-    AND (storage.foldername(name))[1] = auth.uid()::text
+    AND (storage.foldername(name))[1] = (SELECT auth.uid())::text
 );
 
 CREATE POLICY "payment_receipts_owner_update"
@@ -153,11 +165,11 @@ ON storage.objects FOR UPDATE
 TO authenticated
 USING (
     bucket_id = 'payment-receipts'
-    AND (storage.foldername(name))[1] = auth.uid()::text
+    AND (storage.foldername(name))[1] = (SELECT auth.uid())::text
 )
 WITH CHECK (
     bucket_id = 'payment-receipts'
-    AND (storage.foldername(name))[1] = auth.uid()::text
+    AND (storage.foldername(name))[1] = (SELECT auth.uid())::text
 );
 
 CREATE POLICY "payment_receipts_owner_or_admin_select"
@@ -166,7 +178,7 @@ TO authenticated
 USING (
     bucket_id = 'payment-receipts'
     AND (
-        (storage.foldername(name))[1] = auth.uid()::text
+        (storage.foldername(name))[1] = (SELECT auth.uid())::text
         OR public.is_valorgt_admin()
     )
 );
@@ -198,7 +210,7 @@ CREATE POLICY "payment_requests_select_owner_or_admin"
 ON public.payment_requests FOR SELECT
 TO authenticated
 USING (
-    client_id::text = auth.uid()::text
+    client_id = (SELECT auth.uid())
     OR public.is_valorgt_admin()
 );
 
@@ -206,7 +218,7 @@ CREATE POLICY "payment_requests_insert_owner_pending"
 ON public.payment_requests FOR INSERT
 TO authenticated
 WITH CHECK (
-    client_id::text = auth.uid()::text
+    client_id = (SELECT auth.uid())
     AND lower(coalesce(status, 'pendiente')) = 'pendiente'
 );
 
@@ -241,18 +253,18 @@ BEGIN
         NEW.total_usd := v_price.total_usd;
 
         IF NOT public.is_valorgt_admin() THEN
-            NEW.client_id := auth.uid();
+            NEW.client_id := (SELECT auth.uid());
             NEW.status := 'pendiente';
             NEW.reviewed_at := NULL;
             NEW.reviewed_by := NULL;
             NEW.admin_notes := NULL;
         END IF;
 
-        IF NEW.timestamp IS NULL THEN
-            NEW.timestamp := now();
+        IF NEW."timestamp" IS NULL THEN
+            NEW."timestamp" := now();
         END IF;
     ELSIF TG_OP = 'UPDATE' THEN
-        IF NOT public.is_valorgt_admin() THEN
+        IF NOT public.is_valorgt_admin() AND current_user <> 'postgres' THEN
             RAISE EXCEPTION 'Solo un administrador autorizado puede modificar solicitudes de pago.';
         END IF;
     END IF;
@@ -266,6 +278,8 @@ CREATE TRIGGER trg_enforce_payment_request_integrity
     BEFORE INSERT OR UPDATE ON public.payment_requests
     FOR EACH ROW
     EXECUTE FUNCTION public.enforce_payment_request_integrity();
+
+REVOKE ALL ON FUNCTION public.enforce_payment_request_integrity() FROM PUBLIC, anon, authenticated;
 
 -- 6. RLS ESTRICTO Y BLOQUEO DE AUTO-ACTIVACIÓN EN PUBLIC.PROFILES
 ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
@@ -286,26 +300,31 @@ CREATE POLICY "profiles_select_owner_or_admin"
 ON public.profiles FOR SELECT
 TO authenticated
 USING (
-    id = auth.uid()
+    id = (SELECT auth.uid())
     OR public.is_valorgt_admin()
 );
 
 CREATE POLICY "profiles_insert_owner"
 ON public.profiles FOR INSERT
 TO authenticated
-WITH CHECK (id = auth.uid());
+WITH CHECK (id = (SELECT auth.uid()));
 
 CREATE POLICY "profiles_update_owner_or_admin"
 ON public.profiles FOR UPDATE
 TO authenticated
 USING (
-    id = auth.uid()
+    id = (SELECT auth.uid())
     OR public.is_valorgt_admin()
 )
 WITH CHECK (
-    id = auth.uid()
+    id = (SELECT auth.uid())
     OR public.is_valorgt_admin()
 );
+
+CREATE POLICY "profiles_delete_admin_only"
+ON public.profiles FOR DELETE
+TO authenticated
+USING (public.is_valorgt_admin());
 
 -- TRIGGER QUE IMPIDE AUTO-ACTIVACIÓN O ESCALACIÓN DE PLAN DESDE EL CLIENTE
 CREATE OR REPLACE FUNCTION public.protect_profile_membership()
@@ -338,7 +357,6 @@ BEGIN
     END IF;
 
     IF TG_OP = 'UPDATE' THEN
-        -- Evitar que un usuario active su propia cuenta, cambie su plan, saldo o fechas de vigencia
         NEW.status := OLD.status;
         NEW.plan := OLD.plan;
         NEW.role := OLD.role;
@@ -360,12 +378,31 @@ CREATE TRIGGER trg_protect_profile_membership
     FOR EACH ROW
     EXECUTE FUNCTION public.protect_profile_membership();
 
--- Vista pública segura (sin correos, teléfonos, NIT ni balances) para mostrar nombre de agencia en catálogo
-CREATE OR REPLACE VIEW public.public_agent_profiles AS
-SELECT id, name, company, role
-FROM public.profiles;
+REVOKE ALL ON FUNCTION public.protect_profile_membership() FROM PUBLIC, anon, authenticated;
 
-GRANT SELECT ON public.public_agent_profiles TO anon, authenticated;
+-- Eliminar vista legacy si existiera y exponer solo un directorio mínimo sin PII para el catálogo público
+DROP VIEW IF EXISTS public.public_agent_profiles;
+
+CREATE OR REPLACE FUNCTION public.get_public_agent_directory()
+RETURNS TABLE (
+    id uuid,
+    name text,
+    company text,
+    role text,
+    status text
+)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+    SELECT p.id, p.name, p.company, p.role, p.status
+    FROM public.profiles p
+    WHERE lower(coalesce(p.status, '')) = 'activo';
+$$;
+
+REVOKE ALL ON FUNCTION public.get_public_agent_directory() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.get_public_agent_directory() TO anon, authenticated;
 
 -- 7. RPC IDEMPOTENTE DE ENVÍO DE COMPROBANTE (CON VALIDACIÓN DE PRECIO EN SERVIDOR)
 CREATE OR REPLACE FUNCTION public.submit_payment_request(
@@ -385,7 +422,7 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-    v_uid uuid := auth.uid();
+    v_uid uuid := (SELECT auth.uid());
     v_profile record;
     v_price record;
     v_existing public.payment_requests;
@@ -410,7 +447,6 @@ BEGIN
     SELECT * INTO v_price
       FROM public.calculate_official_plan_price(p_plan_key, p_months, p_promo_code);
 
-    -- Verificar si ya existe la solicitud con el mismo ID (reintento idempotente sin duplicar)
     SELECT * INTO v_existing
       FROM public.payment_requests
      WHERE id = p_request_id;
@@ -434,7 +470,7 @@ BEGIN
                bank_reference = coalesce(p_bank_reference, v_existing.bank_reference),
                currency = coalesce(nullif(trim(p_currency), ''), 'GTQ'),
                promo_code = p_promo_code,
-               timestamp = now()
+               "timestamp" = now()
          WHERE id = p_request_id
          RETURNING * INTO v_result;
 
@@ -457,12 +493,12 @@ BEGIN
         currency,
         promo_code,
         status,
-        timestamp
+        "timestamp"
     ) VALUES (
         p_request_id,
         v_uid,
         coalesce(v_profile.name, 'Socio ValorGT'),
-        coalesce(v_profile.email, auth.jwt() ->> 'email', ''),
+        coalesce(v_profile.email, (SELECT auth.jwt()) ->> 'email', ''),
         coalesce(nullif(trim(p_concept), ''), 'Suscripción ValorGT'),
         v_price.canonical_plan,
         v_price.safe_months,
@@ -482,7 +518,7 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.submit_payment_request(text, text, integer, text, text, text, text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.submit_payment_request(text, text, integer, text, text, text, text, text, text) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.submit_payment_request(text, text, integer, text, text, text, text, text, text) TO authenticated;
 
 -- 8. RPC DE APROBACIÓN / RECHAZO EXCLUSIVA PARA ADMINISTRADORES
@@ -520,7 +556,7 @@ BEGIN
         UPDATE public.payment_requests
            SET status = 'rechazado',
                reviewed_at = v_now,
-               reviewed_by = auth.uid(),
+               reviewed_by = (SELECT auth.uid()),
                admin_notes = coalesce(nullif(trim(p_admin_notes), ''), 'Comprobante rechazado por administración')
          WHERE id = p_request_id;
 
@@ -542,7 +578,7 @@ BEGIN
     UPDATE public.payment_requests
        SET status = 'aprobado',
            reviewed_at = v_now,
-           reviewed_by = auth.uid(),
+           reviewed_by = (SELECT auth.uid()),
            admin_notes = coalesce(nullif(trim(p_admin_notes), ''), 'Pago validado y aprobado por administración ValorGT')
      WHERE id = p_request_id;
 
@@ -569,5 +605,5 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.approve_payment_request(text, boolean, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.approve_payment_request(text, boolean, text) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.approve_payment_request(text, boolean, text) TO authenticated;

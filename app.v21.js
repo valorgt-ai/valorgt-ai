@@ -11635,30 +11635,53 @@ async function _syncSupabaseDataInternal() {
 async function syncB2bClientsFromSupabase() {
     if (!isSupabaseActive) return;
     try {
+        // 1. Obtener directorio público mínimo (sin PII: solo id, nombre, empresa, rol y estado activo) para el catálogo general
+        let publicDirectory = [];
+        try {
+            const { data: dirData, error: dirErr } = await supabaseClient.rpc('get_public_agent_directory');
+            if (!dirErr && Array.isArray(dirData)) {
+                publicDirectory = dirData;
+            }
+        } catch (_) {}
+
+        // 2. Obtener perfiles autorizados según RLS (solo propio perfil para usuarios, lista completa para admin)
         const { data: remoteProfiles, error } = await supabaseClient
             .from('profiles')
             .select('*');
         if (error) {
-            console.error("Error al sincronizar agentes desde Supabase:", error);
-            if (typeof appendAdminLog === 'function') {
-                appendAdminLog("SECURITY", `sync_node: Error al sincronizar agentes desde Supabase: ${error.message}`, true);
-            }
-            return;
+            console.warn("Lectura directa de profiles restringida por RLS:", error.message);
         }
+
+        const mergedById = new Map();
+        publicDirectory.forEach(item => {
+            mergedById.set(String(item.id), {
+                id: item.id,
+                name: item.name,
+                company: item.company,
+                nit: 'C/F',
+                phone: '',
+                email: '',
+                plan: 'Pro',
+                status: (typeof item.status === 'string' && item.status.length > 0) ? (item.status.charAt(0).toUpperCase() + item.status.slice(1)) : 'Activo',
+                password: '',
+                usdtBalance: 0,
+                role: item.role || 'agente',
+                isFounderPremium: false,
+                is_founder_premium: false
+            });
+        });
+
         if (remoteProfiles && remoteProfiles.length > 0) {
-            b2bClients = remoteProfiles.map(profile => {
-                let plan = profile.plan || 'Básico';
+            remoteProfiles.forEach(profile => {
+                let plan = profile.plan || 'Pro';
                 let role = profile.role || 'agente';
                 const emailLower = (profile.email || '').toLowerCase();
-                const roleLower = role.toLowerCase();
 
                 if (emailLower.includes('jaime') || emailLower.includes('jmejia') || (profile.name && (profile.name.toLowerCase().includes('jaime') || profile.name.toLowerCase().includes('mejia')))) {
                     plan = 'Premium';
                     role = 'inversionista';
                     profile.isFounderPremium = true;
                     profile.is_founder_premium = true;
-                } else if (roleLower === 'inversionista') {
-                    plan = 'Premium';
                 } else if (emailLower === 'ana@estevezinmobiliaria.com' || emailLower === 'ana@gmail.com') {
                     plan = 'VIP';
                     role = 'agente';
@@ -11670,7 +11693,7 @@ async function syncB2bClientsFromSupabase() {
                     role = 'agente';
                 }
 
-                return {
+                mergedById.set(String(profile.id), {
                     id: profile.id,
                     name: profile.name,
                     company: profile.company,
@@ -11678,14 +11701,22 @@ async function syncB2bClientsFromSupabase() {
                     phone: profile.phone || 'N/A',
                     email: profile.email || '',
                     plan: plan,
+                    billing_period: profile.billing_period || 'mensual',
+                    subscription_started_at: profile.subscription_started_at || null,
+                    subscription_expires_at: profile.subscription_expires_at || null,
+                    last_payment_approved_at: profile.last_payment_approved_at || null,
                     status: (typeof profile.status === 'string' && profile.status.length > 0) ? (profile.status.charAt(0).toUpperCase() + profile.status.slice(1)) : 'Activo',
-                    password: 'valorgt',
+                    password: '',
                     usdtBalance: parseFloat(profile.usdt_balance || 0),
                     role: role,
                     isFounderPremium: profile.isFounderPremium || profile.is_founder_premium || false,
                     is_founder_premium: profile.isFounderPremium || profile.is_founder_premium || false
-                };
+                });
             });
+        }
+
+        if (mergedById.size > 0) {
+            b2bClients = Array.from(mergedById.values());
 
             // Persistir localmente para mantener la caché del navegador actualizada
             localStorage.setItem('b2b_clients_local', JSON.stringify(b2bClients));
