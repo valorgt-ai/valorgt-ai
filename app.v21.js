@@ -1088,10 +1088,14 @@ function switchView(viewId) {
     const activeBtn = document.getElementById(`nav-btn-${highlightId}`);
     if (activeBtn) activeBtn.classList.add('active');
 
-    // Sincronizar reactivamente los botones de navegación móvil
+    // Sincronizar reactivamente los botones de navegación móvil y cajón lateral
     document.querySelectorAll('.mobile-nav-item').forEach(btn => btn.classList.remove('active'));
     const activeMobileBtn = document.getElementById(`mobile-nav-btn-${highlightId}`);
     if (activeMobileBtn) activeMobileBtn.classList.add('active');
+
+    document.querySelectorAll('.drawer-item').forEach(btn => btn.classList.remove('active'));
+    const activeDrawerBtn = document.getElementById(`drawer-btn-${highlightId}`);
+    if (activeDrawerBtn) activeDrawerBtn.classList.add('active');
 
     // Ocultar todas las vistas y mostrar la seleccionada
     document.querySelectorAll('.app-view').forEach(view => view.classList.remove('active'));
@@ -1389,6 +1393,11 @@ function toggleCurrency() {
     updateAdminMonthlyRevenueHUD();
     calculateAdminAirdropPreview();
     updateSaasMetricsHUD();
+    if (typeof updateSignupExactSummary === 'function') updateSignupExactSummary();
+    if (typeof updateDynamicB2bPaymentTotals === 'function') updateDynamicB2bPaymentTotals();
+    if (typeof renderSignupAiControls === 'function' && typeof signupAiState !== 'undefined' && signupAiState.initialized && signupAiState.step === 6) {
+        renderSignupAiControls();
+    }
 
     // Si la pestaña de oro digital está activa, actualizar el gráfico con la nueva divisa
     const goldTab = document.getElementById('comm-tab-content-oro');
@@ -4848,160 +4857,13 @@ function initCommercialView() {
         });
     }
 
-    // Auto-sincronización de aprobación en la nube en tiempo real
+    // Sincronización segura desde servidor (sin auto-activación desde el cliente ni borrado de comprobantes)
     if (isSupabaseActive && loggedInB2bClient && loggedInB2bClient.id) {
-        // 1. Verificar si hay un request aprobado para este cliente que necesite auto-activación (bypass RLS)
-        supabaseClient
-            .from('payment_requests')
-            .select('*')
-            .eq('client_id', loggedInB2bClient.id)
-            .eq('status', 'aprobado')
-            .then(({ data: approvedReqs, error: reqErr }) => {
-                if (!reqErr && approvedReqs && approvedReqs.length > 0) {
-                    const req = approvedReqs[0];
-                    console.log("⚡ [ValorGT Sync] ¡Detectado comprobante aprobado por el admin en la nube! Auto-activando perfil...");
-
-                    const isSub = req.concept && req.concept.startsWith('Suscripción');
-                    let dbPlan = 'Pro';
-                    if (req.planKey === 'basico') dbPlan = 'Basico';
-                    else if (req.planKey === 'pro') dbPlan = 'Pro';
-                    else if (req.planKey === 'vip') dbPlan = 'VIP';
-                    else if (req.planKey === 'premium') dbPlan = 'Premium';
-
-                    // Forzar plan Premium para inversionistas
-                    const isInvestor = loggedInB2bClient && ((loggedInB2bClient.role || '').toLowerCase() === 'inversionista');
-                    if (isInvestor) {
-                        dbPlan = 'Premium';
-                    }
-
-                    const updatePayload = { status: 'activo' };
-                    if (isSub) {
-                        updatePayload.plan = dbPlan;
-                    }
-
-                    // El propio cliente (dueño autenticado de la fila) sí puede escribir debido a RLS (auth.uid() = id)
-                    supabaseClient
-                        .from('profiles')
-                        .update(updatePayload)
-                        .eq('id', loggedInB2bClient.id)
-                        .then(({ error: profErr }) => {
-                            if (!profErr) {
-                                console.log("✔️ Perfil activado con éxito por el propio cliente.");
-
-                                // Eliminar la solicitud de pago aprobada para limpiar la tabla
-                                supabaseClient
-                                    .from('payment_requests')
-                                    .delete()
-                                    .eq('id', req.id)
-                                    .then(() => console.log("Comprobante aprobado eliminado de Supabase."));
-
-                                // Forzar refresco local
-                                const oldStatus = loggedInB2bClient.status;
-                                loggedInB2bClient.status = 'Activo';
-                                if (isSub) {
-                                    loggedInB2bClient.plan = dbPlan;
-                                    activeB2bPlan = dbPlan.toLowerCase();
-                                }
-
-                                localStorage.setItem('valorgt_active_b2b_client', JSON.stringify(loggedInB2bClient));
-
-                                alert("🎉 ¡EXCELENTE NOTICIA!\n\nTu suscripción ha sido verificada y aprobada por la administración de ValorGT®.\nAhora tienes acceso completo a todas las herramientas profesionales.");
-
-                                renderB2bAgentProfile();
-                                updateSaasMetricsHUD();
-                                updateB2bSubscriptionPendingBanner();
-                                updateLockOverlaysState();
-
-                                switchCommercialTab('home');
-                            } else {
-                                console.error("Error al auto-activar perfil desde cliente:", profErr);
-                            }
-                        });
-                }
-            });
-
-        // 2. Consulta de estado directa como fallback o actualización de saldo
-        supabaseClient
-            .from('profiles')
-            .select('status, plan, usdt_balance, role, billing_period, is_founder_premium')
-            .eq('id', loggedInB2bClient.id)
-            .maybeSingle()
-            .then(({ data, error }) => {
-                if (data && !error) {
-                    const dbStatus = data.status.charAt(0).toUpperCase() + data.status.slice(1);
-                    let dbPlan = data.plan;
-                    const dbBalance = parseFloat(data.usdt_balance || 0);
-                    let dbRole = data.role || 'agente';
-                    const dbBillingPeriod = data.billing_period || 'mensual';
-                    const dbIsFounder = data.is_founder_premium === true;
-
-                    // Sanitizar cuentas demo e inversionistas en Supabase sync
-                    const emailLower = (loggedInB2bClient.email || '').toLowerCase();
-                    const roleLower = dbRole.toLowerCase();
-                    if (roleLower === 'inversionista') {
-                        dbPlan = 'Premium';
-                        // Auto-correct DB plan for investor if it is wrong (using authenticated client RLS bypass)
-                        if (data.plan !== 'Premium') {
-                            supabaseClient.from('profiles').update({ plan: 'Premium' }).eq('id', loggedInB2bClient.id)
-                                .then(() => console.log("⚡ [Auto-Heal] Updated investor plan to Premium in remote database."))
-                                .catch(err => console.error("⚠️ [Auto-Heal] Failed to update investor plan in remote database:", err));
-                        }
-                    } else if (emailLower === 'ana@estevezinmobiliaria.com' || emailLower === 'ana@gmail.com') {
-                        dbPlan = 'VIP';
-                        dbRole = 'agente';
-                        dbBillingPeriod = 'anual';
-                        loggedInB2bClient.isFounderPremium = true;
-                        loggedInB2bClient.is_founder_premium = true;
-                    } else if (emailLower === 'sofia@alianzagt.com') {
-                        dbPlan = 'Básico';
-                        dbRole = 'agente';
-                    } else if (emailLower.includes('jaime') || emailLower === 'jmejia@valorgt.com') {
-                        dbPlan = 'Premium';
-                        dbRole = 'inversionista';
-                        if (!loggedInB2bClient.name || loggedInB2bClient.name.toLowerCase() === 'invitado' || loggedInB2bClient.name.toLowerCase() === 'socio') {
-                            loggedInB2bClient.name = 'Jaime Mejía';
-                        }
-                    }
-
-                    if (loggedInB2bClient.status !== dbStatus || loggedInB2bClient.plan !== dbPlan || loggedInB2bClient.usdtBalance !== dbBalance || loggedInB2bClient.role !== dbRole || loggedInB2bClient.billing_period !== dbBillingPeriod || loggedInB2bClient.is_founder_premium !== dbIsFounder) {
-                        const oldStatus = loggedInB2bClient.status;
-
-                        loggedInB2bClient.status = dbStatus;
-                        loggedInB2bClient.plan = dbPlan;
-                        loggedInB2bClient.usdtBalance = dbBalance;
-                        loggedInB2bClient.role = dbRole;
-                        loggedInB2bClient.billing_period = dbBillingPeriod;
-                        loggedInB2bClient.is_founder_premium = dbIsFounder;
-                        loggedInB2bClient.isFounderPremium = dbIsFounder;
-                        activeB2bPlan = (dbPlan || 'pro').toLowerCase();
-
-                        localStorage.setItem('valorgt_active_b2b_client', JSON.stringify(loggedInB2bClient));
-
-                        console.log(`[B2B Sync] Perfil actualizado automáticamente: Status ${oldStatus} -> ${dbStatus}, Plan -> ${dbPlan}, Rol -> ${dbRole}, Periodo -> ${dbBillingPeriod}`);
-
-                        // Si pasó de Pendiente a Activo, lanzar alerta al usuario
-                        if ((oldStatus === 'Pendiente' || (oldStatus || '').toLowerCase() === 'pendiente') && dbStatus === 'Activo') {
-                            alert("🎉 ¡EXCELENTE NOTICIA!\n\nTu suscripción ha sido verificada y aprobada por la administración de ValorGT®.\nAhora tienes acceso completo a todas las herramientas profesionales.");
-                        }
-
-                    }
-
-                    // Actualizar siempre la UI local para reflejar los datos actualizados y el saludo de Jaime
-                    updateB2bPartnerLevelBadge();
-                    renderB2bAgentProfile();
-                    updateSaasMetricsHUD();
-                    updateB2bSubscriptionPendingBanner();
-                    updateLockOverlaysState();
-
-                    const isPending = dbStatus === 'Pendiente' || (dbStatus || '').toLowerCase() === 'pendiente';
-                    if (isPending) {
-                        switchCommercialTab('suscripcion');
-                    } else {
-                        switchCommercialTab('home');
-                    }
-                }
-            })
-            .catch(err => console.warn("Error en sincronización en segundo plano de perfil:", err));
+        if (typeof refreshUserMembershipStatus === 'function') {
+            refreshUserMembershipStatus(false);
+        }
+    } else if (loggedInB2bClient && typeof renderUserMembershipStatusUI === 'function') {
+        renderUserMembershipStatusUI();
     }
 
     renderPublicPricingGrid();
@@ -6263,7 +6125,231 @@ async function publishAgentProperty(event) {
 }
 
 /**
- * Abre el modal de pasarela de pago para cambiar de plan SaaS
+ * Fuente oficial única de precios ValorGT AI (Pro Q235/$30, Premium Q505/$65, Anual -15%, Propietario Q0)
+ */
+function getOfficialPlanPricing(planKey, months = 1, promoApplied = false) {
+    const normalized = String(planKey || 'pro').toLowerCase();
+    const safeMonths = parseInt(months, 10) === 12 ? 12 : 1;
+    let baseGTQ = 235;
+    let baseUSD = 30;
+    let planLabel = 'Plan Pro';
+    let canonicalKey = 'pro';
+
+    if (normalized === 'propietario') {
+        baseGTQ = 0;
+        baseUSD = 0;
+        planLabel = 'Plan Propietario Gratuito (Hasta 2 Propiedades)';
+        canonicalKey = 'propietario';
+    } else if (normalized === 'premium' || normalized === 'vip') {
+        canonicalKey = normalized === 'vip' ? 'vip' : 'premium';
+        if (promoApplied && normalized === 'vip') {
+            baseGTQ = 250;
+            baseUSD = 32;
+            planLabel = 'Plan Premium Gold (Promo VGT-0626)';
+        } else {
+            baseGTQ = 505;
+            baseUSD = 65;
+            planLabel = 'Plan Premium Gold (+ Billetera XAUt)';
+        }
+    } else if (normalized === 'ad') {
+        baseGTQ = 450;
+        baseUSD = 58;
+        planLabel = 'Pauta Publicitaria Destacada';
+        canonicalKey = 'ad';
+    } else {
+        baseGTQ = 235;
+        baseUSD = 30;
+        planLabel = 'Plan Pro';
+        canonicalKey = 'pro';
+    }
+
+    const discountRate = (safeMonths === 12 && canonicalKey !== 'ad' && canonicalKey !== 'propietario') ? 0.15 : 0;
+    const subtotalGTQ = Number((baseGTQ * safeMonths).toFixed(2));
+    const subtotalUSD = Number((baseUSD * safeMonths).toFixed(2));
+    const discountGTQ = Number((subtotalGTQ * discountRate).toFixed(2));
+    const discountUSD = Number((subtotalUSD * discountRate).toFixed(2));
+    const totalGTQ = Number((subtotalGTQ - discountGTQ).toFixed(2));
+    const totalUSD = Number((subtotalUSD - discountUSD).toFixed(2));
+
+    return {
+        planKey: canonicalKey,
+        planLabel,
+        months: safeMonths,
+        billingPeriod: safeMonths === 12 ? 'anual' : 'mensual',
+        baseGTQ,
+        baseUSD,
+        discountRate,
+        subtotalGTQ,
+        subtotalUSD,
+        discountGTQ,
+        discountUSD,
+        totalGTQ,
+        totalUSD
+    };
+}
+
+function getRoleDisplayLabel(role) {
+    const r = String(role || 'agente').toLowerCase();
+    if (r === 'inversionista') return 'Inversionista';
+    if (r === 'propietario') return 'Propietario Directo';
+    return 'Agente Inmobiliario';
+}
+
+function persistSignupSelection(partial = {}) {
+    try {
+        const prev = getPersistedSignupSelection();
+        const next = {
+            role: partial.role || prev.role || 'agente',
+            plan: partial.plan || prev.plan || 'pro',
+            billingPeriod: partial.billingPeriod || prev.billingPeriod || 'mensual'
+        };
+        if (next.role === 'propietario') next.plan = 'propietario';
+        else if (next.plan === 'propietario') next.plan = 'pro';
+        sessionStorage.setItem('valorgt_signup_selection', JSON.stringify(next));
+        return next;
+    } catch (_) {
+        return { role: 'agente', plan: 'pro', billingPeriod: 'mensual' };
+    }
+}
+
+function getPersistedSignupSelection() {
+    try {
+        const raw = sessionStorage.getItem('valorgt_signup_selection');
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            return {
+                role: parsed.role || 'agente',
+                plan: parsed.plan || 'pro',
+                billingPeriod: parsed.billingPeriod === 'anual' ? 'anual' : 'mensual'
+            };
+        }
+    } catch (_) {}
+    const roleEl = document.getElementById('com-signup-type');
+    const planEl = document.getElementById('com-signup-plan');
+    return {
+        role: (roleEl && roleEl.value) || 'agente',
+        plan: (planEl && planEl.value) || 'pro',
+        billingPeriod: (typeof signupBillingPeriod !== 'undefined' && signupBillingPeriod === 'anual') ? 'anual' : 'mensual'
+    };
+}
+
+function updateSignupExactSummary() {
+    const roleEl = document.getElementById('com-signup-type');
+    const planEl = document.getElementById('com-signup-plan');
+    const role = (roleEl && roleEl.value) || 'agente';
+    const isOwner = role === 'propietario';
+    const planKey = isOwner ? 'propietario' : ((planEl && planEl.value) || 'pro');
+    const months = (typeof signupBillingPeriod !== 'undefined' && signupBillingPeriod === 'anual') ? 12 : 1;
+    const pricing = getOfficialPlanPricing(planKey, months, false);
+
+    const roleLbl = document.getElementById('signup-summary-role');
+    const planCycleLbl = document.getElementById('signup-summary-plan-cycle');
+    const currLbl = document.getElementById('signup-summary-currency');
+    const subLbl = document.getElementById('signup-summary-subtotal');
+    const discLbl = document.getElementById('signup-summary-discount');
+    const totGtqLbl = document.getElementById('signup-summary-total-gtq');
+    const totUsdLbl = document.getElementById('signup-summary-total-usd');
+
+    if (roleLbl) roleLbl.innerText = getRoleDisplayLabel(role);
+    if (planCycleLbl) {
+        planCycleLbl.innerText = isOwner
+            ? 'Plan Propietario Gratuito (Hasta 2 propiedades)'
+            : `${pricing.planLabel} • ${months === 12 ? 'Anual (12 meses - 15% OFF)' : 'Mensual (1 mes)'}`;
+    }
+    if (currLbl) {
+        currLbl.innerText = activeCurrency === 'USD'
+            ? 'Dólares (USD) • Transferencia en Quetzales (GTQ)'
+            : 'Quetzales (GTQ) • Ref. Dólares (USD)';
+    }
+    if (subLbl) {
+        subLbl.innerText = isOwner
+            ? 'Q0.00 ($0.00 USD)'
+            : `Q${formatNumber(pricing.subtotalGTQ.toFixed(2))} ($${formatNumber(pricing.subtotalUSD.toFixed(2))} USD)`;
+    }
+    if (discLbl) {
+        if (pricing.discountRate > 0) {
+            discLbl.innerText = `-15% (-Q${formatNumber(pricing.discountGTQ.toFixed(2))} / -$${formatNumber(pricing.discountUSD.toFixed(2))} USD)`;
+            discLbl.style.color = 'var(--green)';
+        } else {
+            discLbl.innerText = isOwner ? 'Sin cuota mensual (5% venta / 1 mes alquiler)' : '0% (Q0.00)';
+            discLbl.style.color = isOwner ? 'var(--neon-emerald)' : 'var(--text-muted)';
+        }
+    }
+    if (totGtqLbl) {
+        totGtqLbl.innerText = activeCurrency === 'USD'
+            ? `$${formatNumber(pricing.totalUSD.toFixed(2))} USD`
+            : `Q${formatNumber(pricing.totalGTQ.toFixed(2))}`;
+    }
+    if (totUsdLbl) {
+        totUsdLbl.innerText = activeCurrency === 'USD'
+            ? `Transferencia bancaria en Guatemala: Q${formatNumber(pricing.totalGTQ.toFixed(2))}`
+            : `Equivalente: $${formatNumber(pricing.totalUSD.toFixed(2))} USD`;
+    }
+}
+
+let currentPaymentModalStep = 1;
+let pendingPaymentDraftId = null;
+let uploadedReceiptFile = null;
+let userPaymentHistory = [];
+
+function goToPaymentStep(stepNum) {
+    const safeStep = Math.max(1, Math.min(3, parseInt(stepNum, 10) || 1));
+    currentPaymentModalStep = safeStep;
+
+    for (let i = 1; i <= 3; i++) {
+        const panel = document.getElementById(`payment-step-${i}`);
+        const pill = document.getElementById(`payment-stepper-${i}`);
+        if (panel) panel.classList.toggle('hidden', i !== safeStep);
+        if (pill) {
+            pill.classList.toggle('active', i === safeStep);
+            pill.classList.toggle('completed', i < safeStep);
+        }
+    }
+
+    updateDynamicB2bPaymentTotals();
+    if (typeof lucide !== 'undefined') lucide.createIcons();
+}
+
+function copyOfficialBankAccount() {
+    const acc = '2700030709';
+    const btn = document.getElementById('btn-copy-bank-account');
+    const markCopied = () => {
+        if (!btn) return;
+        const orig = btn.innerText;
+        btn.innerText = 'COPIADO ✓';
+        btn.style.background = 'rgba(0, 255, 102, 0.22)';
+        btn.style.borderColor = 'var(--green)';
+        setTimeout(() => {
+            btn.innerText = orig;
+            btn.style.background = 'rgba(0,240,255,0.16)';
+            btn.style.borderColor = 'rgba(0,240,255,0.45)';
+        }, 2000);
+    };
+
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(acc).then(markCopied).catch(() => {
+            prompt('Copia el número de cuenta oficial ValorGT (Banco Industrial):', acc);
+        });
+    } else {
+        prompt('Copia el número de cuenta oficial ValorGT (Banco Industrial):', acc);
+    }
+}
+
+function returnToPaymentStepFromError() {
+    document.getElementById('payment-view-error')?.classList.add('hidden');
+    document.getElementById('payment-view-loading')?.classList.add('hidden');
+    document.getElementById('payment-view-success')?.classList.add('hidden');
+    document.getElementById('payment-view-form')?.classList.remove('hidden');
+    goToPaymentStep(3);
+}
+
+function retryB2bTransferPayment() {
+    document.getElementById('payment-view-error')?.classList.add('hidden');
+    processB2bTransferPayment(null, true);
+}
+
+/**
+ * Abre el modal de pasarela de pago en 3 pasos para activar o cambiar plan SaaS
  */
 function openPlanPayment(planKey) {
     if (planKey === activeB2bPlan && loggedInB2bClient && (loggedInB2bClient.status === 'Activo' || loggedInB2bClient.status === 'activo')) {
@@ -6273,12 +6359,11 @@ function openPlanPayment(planKey) {
 
     pendingPaymentType = 'subscription';
     pendingPaymentTarget = planKey;
+    pendingPaymentDraftId = null;
 
-    // Resetear/Aplicar código promocional de transferencias B2B según el flujo
     const isPromoActive = localStorage.getItem('valorgt_promo_signup_active') === 'true';
     if (planKey === 'vip' && isPromoActive) {
         b2bPromoDiscountApplied = true;
-        // Limpiar el flag para que no interfiera en futuras navegaciones
         localStorage.removeItem('valorgt_promo_signup_active');
     } else {
         b2bPromoDiscountApplied = false;
@@ -6294,32 +6379,38 @@ function openPlanPayment(planKey) {
         b2bPromoStatus.style.color = (planKey === 'vip' && isPromoActive) ? "var(--green)" : "";
     }
 
-    // Habilitar y resetear duración según el ciclo seleccionado
+    const bankRefInput = document.getElementById('payment-bank-reference');
+    if (bankRefInput) bankRefInput.value = '';
+
+    // Conservar ciclo seleccionado durante el registro o en la tabla de planes
+    const persisted = getPersistedSignupSelection();
+    const effectivePeriod = (loggedInB2bClient && loggedInB2bClient.billing_period)
+        || billingPeriod
+        || signupBillingPeriod
+        || persisted.billingPeriod
+        || 'mensual';
+
     const durationSelect = document.getElementById('payment-duration-select');
     if (durationSelect) {
-        const period = loggedInB2bClient ? billingPeriod : signupBillingPeriod;
-        durationSelect.value = period === 'anual' ? "12" : "1";
+        durationSelect.value = effectivePeriod === 'anual' ? "12" : "1";
         durationSelect.removeAttribute('disabled');
     }
 
     resetReceiptUploadUI();
 
-    let planName = "";
-    if (planKey === 'basico' || planKey === 'pro') {
-        planName = "Suscripción Plan Pro (Q235 / $30 USD)";
-    } else if (planKey === 'vip' || planKey === 'premium') {
-        planName = "Suscripción Plan Premium + Billetera XAUt (Q505 / $65 USD)";
-    }
+    document.getElementById('payment-view-form')?.classList.remove('hidden');
+    document.getElementById('payment-view-loading')?.classList.add('hidden');
+    document.getElementById('payment-view-error')?.classList.add('hidden');
+    document.getElementById('payment-view-success')?.classList.add('hidden');
 
-    // Actualizar interfaz del modal
-    document.getElementById('payment-concept-label').innerText = planName;
+    goToPaymentStep(1);
     updateDynamicB2bPaymentTotals();
 
-    // Mostrar modal
     const modal = document.getElementById('commercial-payment-modal');
     if (modal) {
         modal.classList.add('active');
     }
+    if (typeof lucide !== 'undefined') lucide.createIcons();
 }
 
 function promotePropertyOnCover(event) {
@@ -6338,8 +6429,8 @@ function promotePropertyOnCover(event) {
 
     pendingPaymentType = 'ad';
     pendingPaymentTarget = { propertyId: propertyId, zone: zoneKey };
+    pendingPaymentDraftId = null;
 
-    // Desactivar y resetear duración para pauta publicitaria (es de 1 mes fijo)
     const durationSelect = document.getElementById('payment-duration-select');
     if (durationSelect) {
         durationSelect.value = "1";
@@ -6348,15 +6439,20 @@ function promotePropertyOnCover(event) {
 
     resetReceiptUploadUI();
 
-    // Actualizar interfaz del modal
+    document.getElementById('payment-view-form')?.classList.remove('hidden');
+    document.getElementById('payment-view-loading')?.classList.add('hidden');
+    document.getElementById('payment-view-error')?.classList.add('hidden');
+    document.getElementById('payment-view-success')?.classList.add('hidden');
+
     document.getElementById('payment-concept-label').innerText = `Pauta Destacada: ${selectedProp.title} [ID: ${selectedProp.id}]`;
+    goToPaymentStep(1);
     updateDynamicB2bPaymentTotals();
 
-    // Mostrar modal
     const modal = document.getElementById('commercial-payment-modal');
     if (modal) {
         modal.classList.add('active');
     }
+    if (typeof lucide !== 'undefined') lucide.createIcons();
 }
 
 /**
@@ -6368,13 +6464,16 @@ function closePaymentModal() {
         modal.classList.remove('active');
     }
 
-    // Resetear vistas del modal
     setTimeout(() => {
-        document.getElementById('payment-view-form').classList.remove('hidden');
-        document.getElementById('payment-view-loading').classList.add('hidden');
-        document.getElementById('payment-view-success').classList.add('hidden');
-        document.getElementById('saas-card-form').reset();
-        resetCardPreview();
+        document.getElementById('payment-view-form')?.classList.remove('hidden');
+        document.getElementById('payment-view-loading')?.classList.add('hidden');
+        document.getElementById('payment-view-error')?.classList.add('hidden');
+        document.getElementById('payment-view-success')?.classList.add('hidden');
+        document.getElementById('saas-card-form')?.reset();
+        resetReceiptUploadUI();
+        goToPaymentStep(1);
+        pendingPaymentDraftId = null;
+        if (typeof resetCardPreview === 'function') resetCardPreview();
     }, 300);
 }
 
@@ -6561,11 +6660,28 @@ function savePendingPaymentsLocally() {
 }
 
 /**
- * Maneja la subida del archivo comprobante y lo lee en Base64
+ * Maneja la subida del archivo comprobante (imagen o PDF, máx. 8 MB) y prepara vista previa
  */
 function handleReceiptFileChange(event) {
     const file = event.target.files[0];
     if (!file) return;
+
+    const maxBytes = 8 * 1024 * 1024;
+    if (file.size > maxBytes) {
+        alert('⚠️ El archivo excede el límite permitido de 8 MB. Por favor adjunta una captura o PDF más liviano.');
+        event.target.value = '';
+        return;
+    }
+
+    const isImage = file.type.startsWith('image/');
+    const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+    if (!isImage && !isPdf) {
+        alert('⚠️ Formato no compatible. Adjunta una imagen (JPG, PNG, WEBP) o un documento PDF.');
+        event.target.value = '';
+        return;
+    }
+
+    uploadedReceiptFile = file;
 
     const reader = new FileReader();
     reader.onload = function (e) {
@@ -6574,17 +6690,28 @@ function handleReceiptFileChange(event) {
         const wrapper = document.getElementById('receipt-upload-wrapper');
         const icon = document.getElementById('receipt-upload-icon');
         const text = document.getElementById('receipt-upload-text');
+        const previewImg = document.getElementById('receipt-preview-thumb');
 
         if (wrapper) {
             wrapper.style.borderColor = 'var(--neon-emerald)';
-            wrapper.style.background = 'rgba(52, 199, 89, 0.05)';
+            wrapper.style.background = 'rgba(0, 255, 128, 0.06)';
         }
         if (icon) {
             icon.style.color = 'var(--neon-emerald)';
         }
         if (text) {
-            text.innerText = '¡Comprobante Cargado Exitosamente ✔️!';
+            const sizeKb = Math.max(1, Math.round(file.size / 1024));
+            text.innerText = `Comprobante listo: ${file.name} (${sizeKb} KB) ✔️`;
             text.style.color = 'var(--neon-emerald)';
+        }
+        if (previewImg) {
+            if (isImage) {
+                previewImg.src = uploadedReceiptBase64;
+                previewImg.style.display = 'block';
+            } else {
+                previewImg.src = '';
+                previewImg.style.display = 'none';
+            }
         }
     };
     reader.readAsDataURL(file);
@@ -6595,24 +6722,325 @@ function handleReceiptFileChange(event) {
  */
 function resetReceiptUploadUI() {
     uploadedReceiptBase64 = '';
+    uploadedReceiptFile = null;
     const fileInput = document.getElementById('payment-receipt-file');
     if (fileInput) fileInput.value = '';
 
     const wrapper = document.getElementById('receipt-upload-wrapper');
     const icon = document.getElementById('receipt-upload-icon');
     const text = document.getElementById('receipt-upload-text');
+    const previewImg = document.getElementById('receipt-preview-thumb');
 
     if (wrapper) {
-        wrapper.style.borderColor = 'rgba(255, 255, 255, 0.15)';
-        wrapper.style.background = 'rgba(0,0,0,0.3)';
+        wrapper.style.borderColor = 'rgba(0, 240, 255, 0.35)';
+        wrapper.style.background = 'rgba(0,0,0,0.4)';
     }
     if (icon) {
-        icon.style.color = 'var(--text-muted)';
+        icon.style.color = 'var(--cyan)';
     }
     if (text) {
-        text.innerText = 'Haz clic para seleccionar el comprobante desde tu dispositivo';
-        text.style.color = 'var(--text-muted)';
+        text.innerText = 'Haz clic aquí para adjuntar la captura o PDF del comprobante (máx. 8 MB)';
+        text.style.color = 'var(--text-secondary)';
     }
+    if (previewImg) {
+        previewImg.src = '';
+        previewImg.style.display = 'none';
+    }
+}
+
+/**
+ * Comprime una imagen cliente solo como respaldo cuando el bucket privado aún no ha sido creado
+ */
+function compressReceiptDataUrlIfImage(dataUrl) {
+    return new Promise((resolve) => {
+        if (!dataUrl || !dataUrl.startsWith('data:image/')) {
+            resolve(dataUrl);
+            return;
+        }
+        const img = new Image();
+        img.onload = () => {
+            try {
+                const maxDim = 1200;
+                let w = img.width;
+                let h = img.height;
+                if (w > maxDim || h > maxDim) {
+                    const ratio = Math.min(maxDim / w, maxDim / h);
+                    w = Math.round(w * ratio);
+                    h = Math.round(h * ratio);
+                }
+                const canvas = document.createElement('canvas');
+                canvas.width = w;
+                canvas.height = h;
+                const ctx = canvas.getContext('2d');
+                ctx.drawImage(img, 0, 0, w, h);
+                resolve(canvas.toDataURL('image/jpeg', 0.78));
+            } catch (_) {
+                resolve(dataUrl);
+            }
+        };
+        img.onerror = () => resolve(dataUrl);
+        img.src = dataUrl;
+    });
+}
+
+function formatMembershipDateEs(isoStr) {
+    if (!isoStr) return '--';
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return '--';
+    return d.toLocaleDateString('es-GT', { day: '2-digit', month: 'short', year: 'numeric' });
+}
+
+/**
+ * Consulta en tiempo real el estado del perfil, vigencia y pagos del usuario autenticado
+ */
+async function refreshUserMembershipStatus(showFeedback = false) {
+    if (!loggedInB2bClient || !loggedInB2bClient.id) {
+        renderUserMembershipStatusUI();
+        return;
+    }
+
+    if (isSupabaseActive && supabaseClient) {
+        try {
+            let profRes = await supabaseClient
+                .from('profiles')
+                .select('status, plan, usdt_balance, role, billing_period, is_founder_premium, subscription_started_at, subscription_expires_at, last_payment_approved_at')
+                .eq('id', loggedInB2bClient.id)
+                .maybeSingle();
+
+            if (profRes.error && /column .* does not exist/i.test(profRes.error.message || '')) {
+                profRes = await supabaseClient
+                    .from('profiles')
+                    .select('status, plan, usdt_balance, role, billing_period, is_founder_premium')
+                    .eq('id', loggedInB2bClient.id)
+                    .maybeSingle();
+            }
+
+            if (profRes.data && !profRes.error) {
+                const data = profRes.data;
+                const oldStatus = loggedInB2bClient.status;
+                const dbStatus = data.status
+                    ? (data.status.charAt(0).toUpperCase() + data.status.slice(1).toLowerCase())
+                    : (loggedInB2bClient.status || 'Pendiente');
+                const dbPlan = data.plan || loggedInB2bClient.plan || 'Pro';
+                const dbBalance = parseFloat(data.usdt_balance || 0);
+                const dbRole = data.role || loggedInB2bClient.role || 'agente';
+                const dbBillingPeriod = data.billing_period || loggedInB2bClient.billing_period || 'mensual';
+
+                loggedInB2bClient.status = dbStatus;
+                loggedInB2bClient.plan = dbPlan;
+                loggedInB2bClient.usdtBalance = dbBalance;
+                loggedInB2bClient.role = dbRole;
+                loggedInB2bClient.billing_period = dbBillingPeriod;
+                loggedInB2bClient.is_founder_premium = data.is_founder_premium === true;
+                loggedInB2bClient.isFounderPremium = data.is_founder_premium === true;
+                if (data.subscription_started_at) loggedInB2bClient.subscription_started_at = data.subscription_started_at;
+                if (data.subscription_expires_at) loggedInB2bClient.subscription_expires_at = data.subscription_expires_at;
+                if (data.last_payment_approved_at) loggedInB2bClient.last_payment_approved_at = data.last_payment_approved_at;
+
+                activeB2bPlan = (dbPlan || 'pro').toLowerCase();
+                billingPeriod = dbBillingPeriod === 'anual' ? 'anual' : 'mensual';
+                localStorage.setItem('valorgt_active_b2b_client', JSON.stringify(loggedInB2bClient));
+
+                if ((oldStatus || '').toLowerCase() === 'pendiente' && dbStatus === 'Activo') {
+                    alert("🎉 ¡MEMBRESÍA ACTIVADA!\n\nTu pago fue validado y aprobado por la administración de ValorGT®. Ya puedes consultar tu vigencia y usar todas tus herramientas.");
+                }
+            }
+
+            // Cargar historial propio de pagos del usuario (protegido por RLS)
+            const payRes = await supabaseClient
+                .from('payment_requests')
+                .select('*')
+                .eq('client_id', loggedInB2bClient.id)
+                .order('timestamp', { ascending: false });
+
+            if (!payRes.error && Array.isArray(payRes.data)) {
+                userPaymentHistory = payRes.data.map(row => ({
+                    id: row.id,
+                    clientId: row.client_id,
+                    clientName: row.client_name,
+                    clientEmail: row.client_email,
+                    concept: row.concept,
+                    planKey: row.plan_key,
+                    months: parseInt(row.months, 10) || 1,
+                    totalUSD: parseFloat(row.total_usd || 0),
+                    totalGTQ: parseFloat(row.total_gtq || 0),
+                    receipt: row.receipt,
+                    receiptPath: row.receipt_path || null,
+                    bankReference: row.bank_reference || '',
+                    status: (row.status || 'pendiente').toLowerCase(),
+                    reviewedAt: row.reviewed_at || null,
+                    adminNotes: row.admin_notes || '',
+                    timestamp: row.timestamp
+                }));
+
+                // Fusionar sin duplicar en memoria local para banners
+                userPaymentHistory.forEach(item => {
+                    const idx = pendingPaymentRequests.findIndex(r => r.id === item.id);
+                    if (idx === -1) pendingPaymentRequests.push(item);
+                    else pendingPaymentRequests[idx] = { ...pendingPaymentRequests[idx], ...item };
+                });
+            }
+        } catch (err) {
+            console.warn("Error al sincronizar estado de membresía y pagos:", err);
+        }
+    }
+
+    updateB2bPartnerLevelBadge();
+    renderB2bAgentProfile();
+    updateSaasMetricsHUD();
+    renderUserMembershipStatusUI();
+    updateB2bSubscriptionPendingBanner();
+    updateLockOverlaysState();
+
+    if (showFeedback) {
+        const badge = document.getElementById('b2b-status-badge');
+        if (badge) {
+            badge.style.transform = 'scale(1.06)';
+            setTimeout(() => { badge.style.transform = ''; }, 250);
+        }
+    }
+}
+
+/**
+ * Renderiza el panel de estado de membresía, vigencia, confirmación de activación e historial de pagos
+ */
+function renderUserMembershipStatusUI() {
+    const card = document.getElementById('b2b-membership-status-card');
+    if (!card || !loggedInB2bClient) return;
+
+    const statusLower = (loggedInB2bClient.status || 'pendiente').toLowerCase();
+    const roleLower = (loggedInB2bClient.role || 'agente').toLowerCase();
+    const isOwner = roleLower === 'propietario';
+    const planLabel = isOwner ? 'Plan Propietario Gratuito' : `Plan ${loggedInB2bClient.plan || 'Pro'}`;
+    const cycleLabel = (loggedInB2bClient.billing_period === 'anual') ? 'Anual (12 meses • -15%)' : (isOwner ? 'Sin cuota mensual' : 'Mensual (1 mes)');
+
+    const ownPayments = (userPaymentHistory && userPaymentHistory.length > 0)
+        ? userPaymentHistory
+        : (pendingPaymentRequests || []).filter(r =>
+            (r.clientId && r.clientId === loggedInB2bClient.id) ||
+            (r.clientEmail && loggedInB2bClient.email && r.clientEmail.toLowerCase() === loggedInB2bClient.email.toLowerCase())
+        );
+
+    const latestPending = ownPayments.find(p => (p.status || '').toLowerCase() === 'pendiente');
+    const latestApproved = ownPayments.find(p => (p.status || '').toLowerCase() === 'aprobado');
+    const latestRejected = ownPayments.find(p => (p.status || '').toLowerCase() === 'rechazado');
+
+    const headingEl = document.getElementById('b2b-status-plan-heading');
+    const badgeEl = document.getElementById('b2b-status-badge');
+    const planEl = document.getElementById('b2b-metric-plan');
+    const cycleEl = document.getElementById('b2b-metric-cycle');
+    const validityEl = document.getElementById('b2b-metric-validity');
+    const confirmEl = document.getElementById('b2b-metric-confirmation');
+    const histCountEl = document.getElementById('b2b-payment-history-count');
+    const histListEl = document.getElementById('b2b-payment-history-list');
+
+    if (headingEl) headingEl.innerText = `${getRoleDisplayLabel(roleLower)} • ${planLabel}`;
+    if (planEl) planEl.innerText = `${getRoleDisplayLabel(roleLower)} / ${loggedInB2bClient.plan || 'Pro'}`;
+    if (cycleEl) cycleEl.innerText = cycleLabel;
+
+    if (badgeEl) {
+        if (statusLower === 'activo') {
+            badgeEl.className = 'status-pill status-pill-active';
+            badgeEl.innerText = isOwner ? '● Propietario Activo (Gratis)' : '● Membresía Activa y Verificada';
+        } else if (latestPending) {
+            badgeEl.className = 'status-pill status-pill-pending';
+            badgeEl.innerText = '● Comprobante en Validación';
+        } else if (latestRejected && !latestApproved) {
+            badgeEl.className = 'status-pill status-pill-rejected';
+            badgeEl.innerText = '● Comprobante Rechazado';
+        } else {
+            badgeEl.className = 'status-pill status-pill-pending';
+            badgeEl.innerText = '● Pendiente de Pago';
+        }
+    }
+
+    // Calcular vigencia y confirmación de activación
+    let expiresIso = loggedInB2bClient.subscription_expires_at || null;
+    let approvedIso = loggedInB2bClient.last_payment_approved_at || (latestApproved && (latestApproved.reviewedAt || latestApproved.timestamp)) || null;
+    if (!expiresIso && statusLower === 'activo' && !isOwner && approvedIso) {
+        const months = (latestApproved && latestApproved.months) || (loggedInB2bClient.billing_period === 'anual' ? 12 : 1);
+        const expDate = new Date(approvedIso);
+        if (!Number.isNaN(expDate.getTime())) {
+            expDate.setMonth(expDate.getMonth() + months);
+            expiresIso = expDate.toISOString();
+        }
+    }
+
+    if (validityEl) {
+        if (isOwner) {
+            validityEl.innerText = 'Permanente (Hasta 2 propiedades)';
+            validityEl.style.color = 'var(--neon-emerald)';
+        } else if (statusLower === 'activo' && expiresIso) {
+            const daysLeft = Math.max(0, Math.ceil((new Date(expiresIso).getTime() - Date.now()) / (1000 * 60 * 60 * 24)));
+            validityEl.innerText = `Vigente hasta ${formatMembershipDateEs(expiresIso)} (${daysLeft} días)`;
+            validityEl.style.color = daysLeft <= 5 ? 'var(--orange)' : 'var(--green)';
+        } else if (statusLower === 'activo') {
+            validityEl.innerText = `Activa (${loggedInB2bClient.billing_period === 'anual' ? 'Ciclo Anual' : 'Ciclo Mensual'})`;
+            validityEl.style.color = 'var(--green)';
+        } else {
+            validityEl.innerText = 'Inicia al aprobar tu pago';
+            validityEl.style.color = 'var(--text-secondary)';
+        }
+    }
+
+    if (confirmEl) {
+        if (isOwner) {
+            confirmEl.innerText = 'Activado (Sin transferencia)';
+            confirmEl.style.color = 'var(--neon-emerald)';
+        } else if (statusLower === 'activo') {
+            confirmEl.innerText = approvedIso ? `Aprobado el ${formatMembershipDateEs(approvedIso)}` : 'Confirmado por Administración';
+            confirmEl.style.color = 'var(--green)';
+        } else if (latestPending) {
+            confirmEl.innerText = `En revisión (${latestPending.id})`;
+            confirmEl.style.color = 'var(--orange)';
+        } else if (latestRejected) {
+            confirmEl.innerText = 'Requiere nuevo comprobante';
+            confirmEl.style.color = 'var(--red)';
+        } else {
+            confirmEl.innerText = 'Sin comprobante enviado';
+            confirmEl.style.color = 'var(--text-muted)';
+        }
+    }
+
+    if (histCountEl) {
+        histCountEl.innerText = `${ownPayments.length} registro${ownPayments.length === 1 ? '' : 's'}`;
+    }
+
+    if (histListEl) {
+        if (ownPayments.length === 0) {
+            histListEl.innerHTML = `<div style="color: var(--text-muted); font-size: 0.78rem;">Aún no registras solicitudes de transferencia bancaria.</div>`;
+        } else {
+            histListEl.innerHTML = ownPayments.map(p => {
+                const st = (p.status || 'pendiente').toLowerCase();
+                let stClass = 'status-pill-pending';
+                let stText = 'Pendiente de validación';
+                if (st === 'aprobado') {
+                    stClass = 'status-pill-active';
+                    stText = 'Aprobado y Activado';
+                } else if (st === 'rechazado') {
+                    stClass = 'status-pill-rejected';
+                    stText = 'Rechazado';
+                }
+                return `
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; padding: 10px 12px; border-radius: 8px; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.1);">
+                        <div>
+                            <div style="color: #fff; font-weight: 700; font-size: 0.82rem;">${p.concept} <span style="color: var(--text-muted); font-weight: 400;">(${p.id})</span></div>
+                            <div class="font-mono" style="font-size: 0.72rem; color: var(--text-secondary); margin-top: 2px;">
+                                ${p.months} mes${p.months > 1 ? 'es' : ''} • Q${formatNumber(Number(p.totalGTQ || 0).toFixed(2))} ($${formatNumber(Number(p.totalUSD || 0).toFixed(2))} USD) • ${formatMembershipDateEs(p.timestamp)}
+                            </div>
+                            ${p.adminNotes ? `<div style="font-size: 0.72rem; color: var(--orange); margin-top: 3px;">Nota admin: ${p.adminNotes}</div>` : ''}
+                        </div>
+                        <div style="display: flex; align-items: center; gap: 8px;">
+                            <span class="status-pill ${stClass}" style="font-size: 0.66rem; padding: 3px 10px;">${stText}</span>
+                            ${st === 'rechazado' ? `<button type="button" onclick="openPlanPayment('${p.planKey || 'pro'}')" class="btn-commercial btn-commercial-cyan" style="padding: 4px 10px; font-size: 0.68rem;">Reenviar Pago</button>` : ''}
+                        </div>
+                    </div>
+                `;
+            }).join('');
+        }
+    }
+
+    if (typeof lucide !== 'undefined') lucide.createIcons();
 }
 
 /**
@@ -6624,48 +7052,53 @@ function updateB2bSubscriptionPendingBanner() {
 
     if (loggedInB2bClient && (loggedInB2bClient.status === 'Pendiente' || loggedInB2bClient.status?.toLowerCase() === 'pendiente')) {
         banner.className = "glassmorphism font-mono";
-        banner.style.padding = "15px";
-        banner.style.border = "1px solid rgba(255, 149, 0, 0.3)";
-        banner.style.background = "rgba(255, 149, 0, 0.03)";
-        banner.style.borderRadius = "8px";
+        banner.style.padding = "16px";
+        banner.style.border = "1px solid rgba(255, 159, 10, 0.4)";
+        banner.style.background = "rgba(255, 159, 10, 0.06)";
+        banner.style.borderRadius = "10px";
         banner.style.textAlign = "left";
-        banner.style.boxShadow = "0 0 10px rgba(255, 149, 0, 0.05)";
 
-        // Verificar si el cliente ya subió algún comprobante de pago
-        const hasReceiptRequest = pendingPaymentRequests && pendingPaymentRequests.some(r =>
-            (r.clientId && r.clientId === loggedInB2bClient.id) ||
-            (r.clientEmail && r.clientEmail.toLowerCase() === loggedInB2bClient.email.toLowerCase())
+        const ownPayments = (userPaymentHistory && userPaymentHistory.length > 0) ? userPaymentHistory : pendingPaymentRequests;
+        const hasPendingReceipt = ownPayments && ownPayments.some(r =>
+            ((r.clientId && r.clientId === loggedInB2bClient.id) ||
+                (r.clientEmail && loggedInB2bClient.email && r.clientEmail.toLowerCase() === loggedInB2bClient.email.toLowerCase())) &&
+            (r.status || 'pendiente').toLowerCase() === 'pendiente'
         );
 
-        if (hasReceiptRequest) {
+        const targetPlan = (loggedInB2bClient.plan || activeB2bPlan || 'pro').toLowerCase();
+
+        if (hasPendingReceipt) {
             banner.innerHTML = `
                 <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 8px;">
-                    <i data-lucide="clock" class="spinner-slow" style="color: #ff9500; width: 16px; height: 16px;"></i>
-                    <strong style="color: #ff9500; font-size: 0.85rem; text-shadow: 0 0 5px rgba(255,149,0,0.2);">Suscripción Pendiente de Verificación Bancaria</strong>
+                    <i data-lucide="clock" class="spinner-slow" style="color: var(--orange); width: 17px; height: 17px;"></i>
+                    <strong style="color: var(--orange); font-size: 0.88rem;">Comprobante recibido, pendiente de validación</strong>
                 </div>
-                <p style="font-size: 0.7rem; color: var(--text-secondary); margin: 0 0 12px 0; line-height: 1.4;">
-                    Hemos recibido tu comprobante de transferencia y tu cuenta de agente se encuentra bajo auditoría. Usualmente se completa en un plazo de <strong>1 a 24 horas hábiles</strong>.
+                <p style="font-size: 0.78rem; color: var(--text-secondary); margin: 0 0 12px 0; line-height: 1.45;">
+                    Tu comprobante de transferencia fue guardado en el servidor y está bajo verificación administrativa. Tu membresía se activará automáticamente en cuanto el administrador apruebe el pago (1 a 24 horas hábiles).
                 </p>
-                <div style="display: flex; align-items: center; gap: 8px;">
-                    <a href="https://wa.me/50247996413?text=Hola%20ValorGT%2C%20quisiera%20consultar%20el%20estado%20de%20mi%20suscripci%C3%B3n%20para%20la%20cuenta%20${encodeURIComponent(loggedInB2bClient.email)}" target="_blank" style="display: inline-flex; align-items: center; gap: 6px; background: linear-gradient(135deg, #25D366, #128C7E); color: #fff; text-decoration: none; border-radius: 4px; font-size: 0.65rem; font-weight: bold; padding: 6px 12px; border: 1px solid rgba(255,255,255,0.1); cursor: pointer; transition: all 0.3s; box-shadow: 0 0 8px rgba(37, 211, 102, 0.2);">
-                        <i data-lucide="message-square" style="width: 12px; height: 12px;"></i> Contactar Soporte WhatsApp (+502 4041-6471)
+                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                    <button type="button" onclick="refreshUserMembershipStatus(true)" style="display: inline-flex; align-items: center; gap: 6px; background: rgba(0,240,255,0.14); color: #fff; border: 1px solid rgba(0,240,255,0.45); border-radius: 6px; font-size: 0.72rem; font-weight: bold; padding: 7px 12px; cursor: pointer;">
+                        <i data-lucide="refresh-cw" style="width: 12px; height: 12px;"></i> Consultar Estado Ahora
+                    </button>
+                    <a href="https://wa.me/50247996413?text=Hola%20ValorGT%2C%20quisiera%20consultar%20el%20estado%20de%20mi%20suscripci%C3%B3n%20para%20la%20cuenta%20${encodeURIComponent(loggedInB2bClient.email)}" target="_blank" style="display: inline-flex; align-items: center; gap: 6px; background: linear-gradient(135deg, #25D366, #128C7E); color: #fff; text-decoration: none; border-radius: 6px; font-size: 0.72rem; font-weight: bold; padding: 7px 12px; border: 1px solid rgba(255,255,255,0.15);">
+                        <i data-lucide="message-square" style="width: 12px; height: 12px;"></i> Soporte WhatsApp (+502 4041-6471)
                     </a>
                 </div>
             `;
         } else {
             banner.innerHTML = `
                 <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 8px;">
-                    <i data-lucide="alert-triangle" style="color: #ff375f; width: 16px; height: 16px;"></i>
-                    <strong style="color: #ff375f; font-size: 0.85rem; text-shadow: 0 0 5px rgba(255,55,95,0.2);">Suscripción Pendiente de Pago</strong>
+                    <i data-lucide="alert-triangle" style="color: var(--red); width: 17px; height: 17px;"></i>
+                    <strong style="color: var(--red); font-size: 0.88rem;">Suscripción Pendiente de Pago</strong>
                 </div>
-                <p style="font-size: 0.7rem; color: var(--text-secondary); margin: 0 0 12px 0; line-height: 1.4;">
-                    Tu cuenta ha sido creada en estado Pendiente. Para activar el acceso completo, por favor realiza la transferencia bancaria y sube tu comprobante de depósito.
+                <p style="font-size: 0.78rem; color: var(--text-secondary); margin: 0 0 12px 0; line-height: 1.45;">
+                    Tu cuenta está creada en estado Pendiente. Completa los 3 pasos de transferencia bancaria (revisar monto, transferir a BI 2700030709 y subir comprobante) para activar tu Plan ${loggedInB2bClient.plan || 'Pro'}.
                 </p>
-                <div style="display: flex; align-items: center; gap: 8px;">
-                    <button onclick="openPlanPayment('${((loggedInB2bClient && (loggedInB2bClient.role || '').toLowerCase() === 'inversionista') ? 'premium' : (activeB2bPlan || 'pro'))}')" style="display: inline-flex; align-items: center; gap: 6px; background: linear-gradient(135deg, var(--cyan) 0%, #0066ff 100%); color: #fff; border: 1px solid rgba(255,255,255,0.1); border-radius: 4px; font-size: 0.65rem; font-weight: bold; padding: 6px 12px; cursor: pointer; transition: all 0.3s; box-shadow: 0 0 8px rgba(0,240,255,0.25);">
-                        <i data-lucide="upload" style="width: 12px; height: 12px;"></i> Subir Comprobante de Pago
+                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                    <button type="button" onclick="openPlanPayment('${targetPlan === 'propietario' ? 'pro' : targetPlan}')" style="display: inline-flex; align-items: center; gap: 6px; background: linear-gradient(135deg, var(--cyan) 0%, #0066ff 100%); color: #fff; border: 1px solid rgba(255,255,255,0.15); border-radius: 6px; font-size: 0.74rem; font-weight: bold; padding: 8px 14px; cursor: pointer;">
+                        <i data-lucide="upload" style="width: 13px; height: 13px;"></i> Completar Pago en 3 Pasos
                     </button>
-                    <a href="https://wa.me/50247996413?text=Hola%20ValorGT%2C%20quisiera%20ayuda%20con%20mi%20suscripci%C3%B3n%20para%20la%20cuenta%20${encodeURIComponent(loggedInB2bClient.email)}" target="_blank" style="display: inline-flex; align-items: center; gap: 6px; background: transparent; color: var(--text-secondary); text-decoration: none; border-radius: 4px; font-size: 0.65rem; font-weight: bold; padding: 6px 12px; border: 1px solid rgba(255,255,255,0.1); cursor: pointer; transition: all 0.3s;">
+                    <a href="https://wa.me/50247996413?text=Hola%20ValorGT%2C%20quisiera%20ayuda%20con%20mi%20suscripci%C3%B3n%20para%20la%20cuenta%20${encodeURIComponent(loggedInB2bClient.email)}" target="_blank" style="display: inline-flex; align-items: center; gap: 6px; background: transparent; color: var(--text-secondary); text-decoration: none; border-radius: 6px; font-size: 0.72rem; font-weight: bold; padding: 8px 12px; border: 1px solid rgba(255,255,255,0.18);">
                         <i data-lucide="message-square" style="width: 12px; height: 12px;"></i> Contactar Soporte
                     </a>
                 </div>
@@ -6681,295 +7114,343 @@ function updateB2bSubscriptionPendingBanner() {
 }
 
 /**
- * Calcula y renderiza en tiempo real los totales en el modal de pago
+ * Calcula y renderiza en tiempo real los totales exactos en los 3 pasos del modal de pago
  */
 function updateDynamicB2bPaymentTotals() {
     const durationSelect = document.getElementById('payment-duration-select');
     if (!durationSelect) return;
 
-    // Permitir selección manual en la pasarela de pagos, no forzar su valor
     if (pendingPaymentType !== 'ad') {
         durationSelect.disabled = false;
-    }
-
-    const months = parseInt(durationSelect.value);
-    let discount = 0;
-    if (months === 12) discount = 0.15; // 15% descuento para Anual (12 Meses)
-
-    let baseGTQ = 0;
-    let baseUSD = 0;
-    if (pendingPaymentTarget === 'basico' || pendingPaymentTarget === 'pro') {
-        baseGTQ = 235;
-        baseUSD = 30;
-    } else if (pendingPaymentTarget === 'vip' || pendingPaymentTarget === 'premium') {
-        if (b2bPromoDiscountApplied && pendingPaymentTarget === 'vip') {
-            baseGTQ = 250;
-            baseUSD = 32;
-        } else {
-            baseGTQ = 505;
-            baseUSD = 65;
-        }
-    } else if (pendingPaymentType === 'ad') {
-        baseGTQ = 450;
-        baseUSD = 58;
+    } else {
+        durationSelect.value = '1';
         durationSelect.disabled = true;
     }
 
-    // Actualizar dinámicamente el concepto con el indicador de promo si corresponde
-    let planName = "";
-    if (pendingPaymentTarget === 'basico' || pendingPaymentTarget === 'pro') {
-        planName = "Suscripción Plan Pro (Sin Billetera XAUt)";
-    } else if (pendingPaymentTarget === 'vip' || pendingPaymentTarget === 'premium') {
-        planName = "Suscripción Plan Premium + Billetera XAUt";
-        if (b2bPromoDiscountApplied && pendingPaymentTarget === 'vip') {
-            planName += " (Promo VGT-0626)";
-        }
-    } else if (pendingPaymentType === 'ad') {
-        planName = "Pauta Publicitaria";
-    }
+    const months = parseInt(durationSelect.value, 10) === 12 ? 12 : 1;
+    const planKey = pendingPaymentType === 'ad' ? 'ad' : (pendingPaymentTarget || 'pro');
+    const pricing = getOfficialPlanPricing(planKey, months, b2bPromoDiscountApplied);
+
+    const role = (loggedInB2bClient && loggedInB2bClient.role) || getPersistedSignupSelection().role || 'agente';
+    const profileEl = document.getElementById('payment-profile-label');
+    if (profileEl) profileEl.innerText = getRoleDisplayLabel(role);
 
     const conceptEl = document.getElementById('payment-concept-label');
     if (conceptEl) {
-        conceptEl.innerText = planName;
+        if (pendingPaymentType === 'ad') {
+            if (!conceptEl.innerText.startsWith('Pauta Destacada:')) {
+                conceptEl.innerText = 'Pauta Publicitaria Destacada';
+            }
+        } else {
+            conceptEl.innerText = `Suscripción ${pricing.planLabel}`;
+        }
     }
 
-    const subtotalGTQ = baseGTQ * months;
-    const subtotalUSD = baseUSD * months;
-    const totalGTQ = subtotalGTQ * (1 - discount);
-    const totalUSD = subtotalUSD * (1 - discount);
-
     const durationLabel = document.getElementById('payment-duration-label');
+    const currencyLabel = document.getElementById('payment-currency-label');
+    const subtotalLabel = document.getElementById('payment-subtotal-label');
     const discountLabel = document.getElementById('payment-discount-label');
     const totalLabel = document.getElementById('payment-total-label');
     const totalUsdLabel = document.getElementById('payment-total-usd-label');
 
     if (durationLabel) {
-        durationLabel.innerText = months === 12 ? '1 Año (12 Meses)' : `${months} Mes${months > 1 ? 'es' : ''}`;
+        durationLabel.innerText = months === 12 ? 'Anual — 12 Meses (-15%)' : 'Mensual — 1 Mes';
+    }
+    if (currencyLabel) {
+        currencyLabel.innerText = activeCurrency === 'USD'
+            ? 'Dólares (USD) • Transferencia BI en Quetzales (GTQ)'
+            : 'Quetzales (GTQ) • Ref. Dólares (USD)';
+    }
+    if (subtotalLabel) {
+        subtotalLabel.innerText = `Q${formatNumber(pricing.subtotalGTQ.toFixed(2))} ($${formatNumber(pricing.subtotalUSD.toFixed(2))} USD)`;
     }
     if (discountLabel) {
-        discountLabel.innerText = `${(discount * 100).toFixed(0)}%`;
-        if (discount > 0) {
-            discountLabel.style.color = 'var(--neon-emerald)';
+        if (pricing.discountRate > 0) {
+            discountLabel.innerText = `-15% (-Q${formatNumber(pricing.discountGTQ.toFixed(2))} / -$${formatNumber(pricing.discountUSD.toFixed(2))} USD)`;
+            discountLabel.style.color = 'var(--green)';
         } else {
+            discountLabel.innerText = '0% (Q0.00)';
             discountLabel.style.color = 'var(--text-muted)';
         }
     }
     if (totalLabel) {
-        totalLabel.innerText = `Q${formatNumber(totalGTQ.toFixed(2))}`;
+        totalLabel.innerText = `Q${formatNumber(pricing.totalGTQ.toFixed(2))}`;
     }
     if (totalUsdLabel) {
-        totalUsdLabel.innerText = `$${formatNumber(totalUSD.toFixed(2))} USD`;
+        totalUsdLabel.innerText = `Equivalente: $${formatNumber(pricing.totalUSD.toFixed(2))} USD`;
     }
+
+    // Sincronizar cabecera de Paso 2 y Paso 3
+    const s2Brief = document.getElementById('payment-step2-plan-brief');
+    const s2Gtq = document.getElementById('payment-step2-exact-gtq');
+    const s2Usd = document.getElementById('payment-step2-exact-usd');
+    const s3Plan = document.getElementById('payment-step3-plan-label');
+    const s3Total = document.getElementById('payment-step3-total-label');
+
+    const cycleShort = months === 12 ? 'Anual (12 meses -15%)' : 'Mensual (1 mes)';
+    if (s2Brief) s2Brief.innerText = `${pricing.planLabel} • ${cycleShort}`;
+    if (s2Gtq) s2Gtq.innerText = `Q${formatNumber(pricing.totalGTQ.toFixed(2))}`;
+    if (s2Usd) s2Usd.innerText = `$${formatNumber(pricing.totalUSD.toFixed(2))} USD`;
+    if (s3Plan) s3Plan.innerText = `${pricing.planLabel} • ${cycleShort}`;
+    if (s3Total) s3Total.innerText = `Q${formatNumber(pricing.totalGTQ.toFixed(2))} ($${formatNumber(pricing.totalUSD.toFixed(2))} USD)`;
 }
 
 /**
- * Envía la solicitud transaccional por transferencia bancaria
+ * Envía el comprobante al servidor Supabase de forma idempotente (sin duplicar al reintentar).
+ * SOLO muestra "Comprobante recibido, pendiente de validación" tras confirmación real del servidor.
  */
-async function processB2bTransferPayment(event) {
+async function processB2bTransferPayment(event, isRetry = false) {
     if (event) event.preventDefault();
 
     const acceptDisclaimerCheckbox = document.getElementById('payment-accept-disclaimer');
     if (acceptDisclaimerCheckbox && !acceptDisclaimerCheckbox.checked) {
-        alert("⚠️ ADVERTENCIA LEGAL: Para continuar, debes aceptar el Disclaimer Legal y Metodológico de la plataforma ValorGT® marcando la casilla de aceptación.");
+        alert("⚠️ Debes aceptar el Disclaimer Legal y Metodológico de ValorGT® para enviar tu comprobante.");
+        goToPaymentStep(3);
         return;
     }
 
-    if (!uploadedReceiptBase64) {
-        alert("⚠️ ERROR DE VALIDACIÓN BANCARIA: Debes subir una foto o captura de tu comprobante de transferencia bancaria.");
+    if (!uploadedReceiptBase64 && !uploadedReceiptFile) {
+        alert("⚠️ Adjunta la imagen o PDF de tu comprobante de transferencia bancaria antes de enviar.");
+        goToPaymentStep(3);
         return;
     }
 
-    document.getElementById('payment-view-form').classList.add('hidden');
-    document.getElementById('payment-view-loading').classList.remove('hidden');
+    const durationSelect = document.getElementById('payment-duration-select');
+    const months = durationSelect && parseInt(durationSelect.value, 10) === 12 ? 12 : 1;
+    const pType = pendingPaymentType || 'subscription';
+    const pTarget = pendingPaymentTarget || 'pro';
+    const pricing = getOfficialPlanPricing(pType === 'ad' ? 'ad' : pTarget, months, b2bPromoDiscountApplied);
+
+    // Mantener el mismo ID transaccional entre reintentos para evitar duplicados en Supabase
+    if (!pendingPaymentDraftId) {
+        const prefix = pType === 'ad' ? 'PAUTA' : 'TXN';
+        const rand = Math.floor(100000 + Math.random() * 900000);
+        pendingPaymentDraftId = `${prefix}-${Date.now().toString(36).toUpperCase()}-${rand}`;
+    }
+    const txnId = pendingPaymentDraftId;
+
+    const showPaymentError = (userMsg) => {
+        document.getElementById('payment-view-loading')?.classList.add('hidden');
+        document.getElementById('payment-view-success')?.classList.add('hidden');
+        document.getElementById('payment-view-form')?.classList.add('hidden');
+        const errMsgEl = document.getElementById('payment-error-message');
+        const errIdEl = document.getElementById('payment-error-draft-id');
+        if (errMsgEl) errMsgEl.innerText = userMsg;
+        if (errIdEl) errIdEl.innerText = txnId;
+        document.getElementById('payment-view-error')?.classList.remove('hidden');
+        if (typeof lucide !== 'undefined') lucide.createIcons();
+    };
+
+    document.getElementById('payment-view-form')?.classList.add('hidden');
+    document.getElementById('payment-view-error')?.classList.add('hidden');
+    document.getElementById('payment-view-success')?.classList.add('hidden');
+    document.getElementById('payment-view-loading')?.classList.remove('hidden');
 
     const logsEl = document.getElementById('payment-status-logs');
+    const appendLog = (msg, color = 'var(--text-secondary)') => {
+        if (!logsEl) return;
+        logsEl.innerHTML += `<p style="color:${color}; margin: 3px 0;">&gt; ${msg}</p>`;
+        logsEl.scrollTop = logsEl.scrollHeight;
+    };
     if (logsEl) {
-        logsEl.innerHTML = '<p class="text-muted">> Leyendo archivo del comprobante bancario (Base64)...</p>';
+        logsEl.innerHTML = `<p style="color:var(--cyan); margin: 3px 0;">&gt; ${isRetry ? 'Reintentando envío seguro' : 'Iniciando envío seguro'} (${txnId})...</p>`;
     }
 
-    setTimeout(async () => {
-        try {
-            if (logsEl) logsEl.innerHTML += '<p class="text-muted">> Conectando con el Ledger transaccional y Supabase...</p>';
+    try {
+        if (!isSupabaseActive || !supabaseClient) {
+            throw new Error('No hay conexión activa con el servidor de ValorGT (Supabase). Verifica tu conexión a internet e intenta nuevamente.');
+        }
 
-            const durationSelect = document.getElementById('payment-duration-select');
-            const months = durationSelect ? parseInt(durationSelect.value) || 1 : 1;
-            let discount = 0;
-            if (months === 12) discount = 0.15;
+        // Verificar sesión autenticada real si es cuenta de Supabase
+        const { data: sessionData } = await supabaseClient.auth.getSession();
+        const authUserId = sessionData && sessionData.session && sessionData.session.user ? sessionData.session.user.id : null;
+        const effectiveClientId = authUserId || (loggedInB2bClient && loggedInB2bClient.id) || null;
+        if (!effectiveClientId) {
+            throw new Error('Tu sesión ha expirado. Inicia sesión nuevamente antes de subir tu comprobante.');
+        }
 
-            const pTarget = pendingPaymentTarget || 'basico';
-            const pType = pendingPaymentType || 'subscription';
+        let conceptText = '';
+        let planKeyVal = pricing.planKey;
+        if (pType === 'subscription') {
+            conceptText = `Suscripción: ${pricing.planLabel}`;
+        } else {
+            const propId = pTarget && pTarget.propertyId ? pTarget.propertyId : 'unknown';
+            const prop = agentUploadedProperties.find(p => String(p.id) === String(propId));
+            const propTitle = prop ? prop.title : 'Propiedad';
+            conceptText = `Pauta: ${propTitle} [ID: ${propId}]`;
+            planKeyVal = 'ad';
+        }
 
-            let baseGTQ = 0;
-            let baseUSD = 0;
-            if (pTarget === 'basico' || pTarget === 'pro') {
-                baseGTQ = 235;
-                baseUSD = 30;
-            } else if (pTarget === 'vip' || pTarget === 'premium') {
-                if (b2bPromoDiscountApplied && pTarget === 'vip') {
-                    baseGTQ = 250;
-                    baseUSD = 32;
+        const bankReference = (document.getElementById('payment-bank-reference')?.value || '').trim();
+        const promoCode = b2bPromoDiscountApplied ? (document.getElementById('b2b-promo-code')?.value || 'VGT-0626').trim().toUpperCase() : null;
+
+        // 1. Subir archivo al bucket privado 'payment-receipts' en Supabase Storage
+        let receiptStoragePath = null;
+        let receiptDbValue = '';
+
+        appendLog('Subiendo comprobante al almacenamiento privado seguro...');
+        if (uploadedReceiptFile) {
+            const rawExt = (uploadedReceiptFile.name.split('.').pop() || 'jpg').toLowerCase().replace(/[^a-z0-9]/g, '');
+            const ext = rawExt || (uploadedReceiptFile.type === 'application/pdf' ? 'pdf' : 'jpg');
+            const storagePath = `${effectiveClientId}/${txnId}.${ext}`;
+
+            const { error: uploadErr } = await supabaseClient.storage
+                .from('payment-receipts')
+                .upload(storagePath, uploadedReceiptFile, {
+                    upsert: true,
+                    contentType: uploadedReceiptFile.type || 'application/octet-stream'
+                });
+
+            if (!uploadErr) {
+                receiptStoragePath = storagePath;
+                receiptDbValue = `storage://payment-receipts/${storagePath}`;
+                appendLog('Archivo resguardado en bóveda privada de comprobantes ✔️', 'var(--green)');
+            } else {
+                const errText = (uploadErr.message || '').toLowerCase();
+                if (errText.includes('bucket not found') || errText.includes('not found')) {
+                    appendLog('Preparando respaldo cifrado del comprobante...', 'var(--orange)');
+                    receiptDbValue = await compressReceiptDataUrlIfImage(uploadedReceiptBase64);
                 } else {
-                    baseGTQ = 505;
-                    baseUSD = 65;
+                    throw new Error(`No se pudo subir el archivo del comprobante al servidor (${uploadErr.message}).`);
                 }
-            } else if (pType === 'ad') {
-                baseGTQ = 450;
-                baseUSD = 58;
-            } else {
-                baseGTQ = 235;
-                baseUSD = 30;
+            }
+        } else {
+            receiptDbValue = await compressReceiptDataUrlIfImage(uploadedReceiptBase64);
+        }
+
+        // 2. Registrar solicitud en Supabase con validación de servidor e idempotencia (sin duplicar)
+        appendLog('Validando monto y guardando solicitud en el servidor...');
+        let persistedRow = null;
+
+        // Intentar primero el RPC endurecido del servidor (submit_payment_request)
+        const rpcRes = await supabaseClient.rpc('submit_payment_request', {
+            p_request_id: txnId,
+            p_plan_key: planKeyVal,
+            p_months: months,
+            p_concept: conceptText,
+            p_receipt: receiptDbValue,
+            p_receipt_path: receiptStoragePath,
+            p_bank_reference: bankReference || null,
+            p_currency: activeCurrency || 'GTQ',
+            p_promo_code: promoCode
+        });
+
+        if (!rpcRes.error && rpcRes.data) {
+            persistedRow = Array.isArray(rpcRes.data) ? rpcRes.data[0] : rpcRes.data;
+        } else {
+            const rpcErrCode = (rpcRes.error && rpcRes.error.code) || '';
+            const rpcErrMsg = (rpcRes.error && rpcRes.error.message) || '';
+            const rpcMissing = rpcErrCode === 'PGRST202' || rpcErrCode === '42883' || /Could not find the function|function .* does not exist/i.test(rpcErrMsg);
+
+            if (!rpcMissing && rpcRes.error) {
+                throw new Error(`Validación del servidor rechazada: ${rpcErrMsg}`);
             }
 
-            const totalGTQ = (baseGTQ * months) * (1 - discount);
-            const totalUSD = (baseUSD * months) * (1 - discount);
-            const txnId = pType === 'ad'
-                ? "PAUTA-" + Math.floor(100000 + Math.random() * 900000)
-                : "TXN-" + Math.floor(100000 + Math.random() * 900000);
-
-            let conceptText = "";
-            let planKeyVal = "";
-            if (pType === 'subscription') {
-                const planStr = (typeof pTarget === 'string' ? pTarget : 'pro').toUpperCase();
-                conceptText = `Suscripción: Plan ${planStr}`;
-                if (planStr === 'VIP' && b2bPromoDiscountApplied) {
-                    conceptText += " (Promo VGT-0626)";
-                }
-                planKeyVal = typeof pTarget === 'string' ? pTarget : 'pro';
-            } else {
-                const propId = pTarget && pTarget.propertyId ? pTarget.propertyId : 'unknown';
-                const prop = agentUploadedProperties.find(p => String(p.id) === String(propId));
-                const propTitle = prop ? prop.title : 'Propiedad';
-                conceptText = `Pauta: ${propTitle} [ID: ${propId}]`;
-                planKeyVal = 'ad';
-            }
-
-            const request = {
+            // Fallback compatible con el esquema actual usando upsert idempotente por id
+            const upsertPayload = {
                 id: txnId,
-                clientId: loggedInB2bClient ? loggedInB2bClient.id : 'demo-client-id',
-                clientName: loggedInB2bClient ? loggedInB2bClient.name : 'Agente Demo',
-                clientEmail: loggedInB2bClient ? loggedInB2bClient.email : 'agente@valorgt.com',
+                client_id: effectiveClientId,
+                client_name: (loggedInB2bClient && loggedInB2bClient.name) || 'Socio ValorGT',
+                client_email: (loggedInB2bClient && loggedInB2bClient.email) || '',
                 concept: conceptText,
-                planKey: planKeyVal,
+                plan_key: planKeyVal,
                 months: months,
-                totalUSD: totalUSD,
-                totalGTQ: totalGTQ,
-                receipt: uploadedReceiptBase64,
+                total_usd: pricing.totalUSD,
+                total_gtq: pricing.totalGTQ,
+                receipt: receiptDbValue,
                 status: 'pendiente',
                 timestamp: new Date().toISOString()
             };
 
-            // 1. Guardar localmente
-            pendingPaymentRequests.unshift(request);
-            savePendingPaymentsLocally();
+            const { data: upData, error: upErr } = await supabaseClient
+                .from('payment_requests')
+                .upsert([upsertPayload], { onConflict: 'id' })
+                .select('id, status, total_gtq, total_usd, months, plan_key, concept, timestamp')
+                .single();
 
-            // 2. Intentar guardar en Supabase 'payment_requests'
-            if (isSupabaseActive && supabaseClient) {
-                try {
-                    const { error: dbErr } = await supabaseClient.from('payment_requests').insert([
-                        {
-                            id: request.id,
-                            client_id: request.clientId,
-                            client_name: request.clientName,
-                            client_email: request.clientEmail,
-                            concept: request.concept,
-                            plan_key: request.planKey,
-                            months: request.months,
-                            total_usd: request.totalUSD,
-                            total_gtq: request.totalGTQ,
-                            receipt: request.receipt,
-                            status: request.status,
-                            timestamp: request.timestamp
-                        }
-                    ]);
-                    if (dbErr) {
-                        console.error("Error al guardar solicitud en Supabase payment_requests:", dbErr);
-                    } else {
-                        console.log("Solicitud de pago registrada exitosamente en Supabase.");
-                    }
-                } catch (supabaseErr) {
-                    console.error("Fallo de red al insertar en Supabase payment_requests:", supabaseErr);
-                }
+            if (upErr || !upData || !upData.id) {
+                throw new Error(`El servidor no confirmó el guardado de la solicitud (${(upErr && upErr.message) || 'sin respuesta'}).`);
             }
-
-            // 3. Cambiar estado del perfil del cliente actual a 'Pendiente'
-            if (loggedInB2bClient) {
-                loggedInB2bClient.status = 'Pendiente';
-
-                // Actualizar localmente en el arreglo de clientes
-                const clientIdx = b2bClients.findIndex(c => c.email && loggedInB2bClient.email && c.email.toLowerCase() === loggedInB2bClient.email.toLowerCase());
-                if (clientIdx !== -1) {
-                    b2bClients[clientIdx].status = 'Pendiente';
-                }
-
-                // Intentar actualizar en Supabase
-                if (isSupabaseActive && supabaseClient) {
-                    try {
-                        supabaseClient.from('profiles').update({ status: 'pendiente' }).eq('id', loggedInB2bClient.id)
-                            .then(() => {
-                                console.log("Estado de perfil actualizado a pendiente en Supabase.");
-                            }).catch(profErr => {
-                                console.warn("Fallo al actualizar status en perfiles de Supabase:", profErr);
-                            });
-                    } catch (supabaseProfErr) {
-                        console.error("Fallo sincrónico al actualizar perfil en Supabase:", supabaseProfErr);
-                    }
-                }
-            }
-
-            // 4. Configurar el modal de éxito con los datos
-            const authCodeEl = document.getElementById('receipt-auth-code');
-            if (authCodeEl) authCodeEl.innerText = `#${txnId}`;
-
-            const refCodeEl = document.getElementById('receipt-ref-code');
-            if (refCodeEl) refCodeEl.innerText = request.concept;
-
-            const amountValEl = document.getElementById('receipt-amount-val');
-            if (amountValEl) amountValEl.innerText = `Q${formatNumber(totalGTQ.toFixed(2))}`;
-
-            // 5. Configurar el enlace de notificación de WhatsApp al admin
-            const whatsappMsg = `Hola ValorGT, acabo de subir mi comprobante de transferencia bancaria en ValorGT AI.\n\nDetalles de mi cuenta:\n- Asesor: ${request.clientName}\n- Correo: ${request.clientEmail}\n- Concepto: ${request.concept}\n- Plazo: ${months} Mes(es)\n- Total Transferido: Q${totalGTQ.toFixed(2)} (Ref: ${txnId}).\n\nPor favor verificar mi transferencia.`;
-            const whatsappUrl = `https://wa.me/50247996413?text=${encodeURIComponent(whatsappMsg)}`;
-
-            const waBtn = document.getElementById('success-whatsapp-admin-btn');
-            if (waBtn) {
-                waBtn.href = whatsappUrl;
-            }
-
-            // 6. Notificación de logs
-            if (typeof appendAdminLog === 'function') {
-                appendAdminLog("SAAS", `pago_transferencia: Solicitud ${txnId} de ${request.clientName} registrada. [EMAIL DESPACHADO] Alerta enviada a valorgt.ai@gmail.com. [WHATSAPP LISTO] Enlace directo de comprobante configurado para el admin (+502 4041-6471).`, false);
-            }
-
-            // 7. Recargar vistas
-            updateB2bSubscriptionPendingBanner();
-            renderAdminPendingPaymentsTable();
-            renderAdminDashboard();
-
-            // Cambiar a la vista de éxito
-            const loadingView = document.getElementById('payment-view-loading');
-            if (loadingView) loadingView.classList.add('hidden');
-
-            const successView = document.getElementById('payment-view-success');
-            if (successView) successView.classList.remove('hidden');
-
-        } catch (err) {
-            console.error("Error crítico procesando pago de transferencia B2B:", err);
-
-            // Fallback de emergencia ante cualquier error de Javascript para asegurar que la UI no se quede colgada
-            alert("⚠️ PROCESADOR TRANSACCIONAL: Se registró un fallo en el Ledger de Supabase, pero tu solicitud ha sido guardada localmente y está en proceso. Por favor, procede con la notificación de WhatsApp. (Detalle técnico: " + (err.message || err) + ")");
-
-            // Forzar mostrar pantalla de éxito
-            const loadingView = document.getElementById('payment-view-loading');
-            if (loadingView) loadingView.classList.add('hidden');
-
-            const successView = document.getElementById('payment-view-success');
-            if (successView) successView.classList.remove('hidden');
+            persistedRow = upData;
         }
-    }, 1800);
+
+        appendLog('Solicitud confirmada y guardada en Supabase ✔️', 'var(--green)');
+
+        // 3. Construir objeto confirmado con los montos devueltos por el servidor
+        const confirmedGTQ = parseFloat(persistedRow.total_gtq ?? pricing.totalGTQ);
+        const confirmedUSD = parseFloat(persistedRow.total_usd ?? pricing.totalUSD);
+        const confirmedMonths = parseInt(persistedRow.months ?? months, 10) || months;
+
+        const savedRequest = {
+            id: persistedRow.id || txnId,
+            clientId: effectiveClientId,
+            clientName: (loggedInB2bClient && loggedInB2bClient.name) || 'Socio ValorGT',
+            clientEmail: (loggedInB2bClient && loggedInB2bClient.email) || '',
+            concept: persistedRow.concept || conceptText,
+            planKey: persistedRow.plan_key || planKeyVal,
+            months: confirmedMonths,
+            totalUSD: confirmedUSD,
+            totalGTQ: confirmedGTQ,
+            receipt: receiptDbValue,
+            receiptPath: receiptStoragePath,
+            bankReference: bankReference,
+            status: 'pendiente',
+            timestamp: persistedRow.timestamp || new Date().toISOString()
+        };
+
+        // Deduplicar en arreglos locales
+        const existingLocalIdx = pendingPaymentRequests.findIndex(r => r.id === savedRequest.id);
+        if (existingLocalIdx === -1) pendingPaymentRequests.unshift(savedRequest);
+        else pendingPaymentRequests[existingLocalIdx] = savedRequest;
+        savePendingPaymentsLocally();
+
+        const existingHistIdx = userPaymentHistory.findIndex(r => r.id === savedRequest.id);
+        if (existingHistIdx === -1) userPaymentHistory.unshift(savedRequest);
+        else userPaymentHistory[existingHistIdx] = savedRequest;
+
+        // Solo limpiar el draft ID cuando el servidor confirmó el guardado
+        pendingPaymentDraftId = null;
+
+        // Actualizar ciclo de facturación seleccionado localmente (sin auto-activar cuenta)
+        if (loggedInB2bClient) {
+            loggedInB2bClient.billing_period = confirmedMonths === 12 ? 'anual' : 'mensual';
+            localStorage.setItem('valorgt_active_b2b_client', JSON.stringify(loggedInB2bClient));
+        }
+
+        // Configurar vista de éxito SOLO tras confirmación del servidor
+        const authCodeEl = document.getElementById('receipt-auth-code');
+        if (authCodeEl) authCodeEl.innerText = `#${savedRequest.id}`;
+
+        const refCodeEl = document.getElementById('receipt-ref-code');
+        if (refCodeEl) refCodeEl.innerText = `${savedRequest.concept} (${confirmedMonths === 12 ? 'Anual 12 meses' : 'Mensual 1 mes'})`;
+
+        const amountValEl = document.getElementById('receipt-amount-val');
+        if (amountValEl) amountValEl.innerText = `Q${formatNumber(confirmedGTQ.toFixed(2))} ($${formatNumber(confirmedUSD.toFixed(2))} USD)`;
+
+        const whatsappMsg = `Hola ValorGT, acabo de subir mi comprobante de transferencia bancaria en ValorGT AI.\n\nDetalles:\n- Usuario: ${savedRequest.clientName}\n- Correo: ${savedRequest.clientEmail}\n- Concepto: ${savedRequest.concept}\n- Ciclo: ${confirmedMonths} Mes(es)\n- Total: Q${confirmedGTQ.toFixed(2)} ($${confirmedUSD.toFixed(2)} USD)\n- Referencia: ${savedRequest.id}${bankReference ? `\n- Boleta: ${bankReference}` : ''}\n\nQuedo atento a la validación administrativa.`;
+        const waBtn = document.getElementById('success-whatsapp-admin-btn');
+        if (waBtn) waBtn.href = `https://wa.me/50247996413?text=${encodeURIComponent(whatsappMsg)}`;
+
+        if (typeof appendAdminLog === 'function') {
+            appendAdminLog("SAAS", `pago_transferencia: Solicitud ${savedRequest.id} de ${savedRequest.clientName} guardada en servidor (Q${confirmedGTQ.toFixed(2)}).`, false);
+        }
+
+        renderUserMembershipStatusUI();
+        updateB2bSubscriptionPendingBanner();
+        renderAdminPendingPaymentsTable();
+
+        document.getElementById('payment-view-loading')?.classList.add('hidden');
+        document.getElementById('payment-view-success')?.classList.remove('hidden');
+        if (typeof lucide !== 'undefined') lucide.createIcons();
+
+    } catch (err) {
+        console.error("Error al guardar comprobante en Supabase:", err);
+        showPaymentError(err.message || 'No se pudo completar el guardado en el servidor. Puedes reintentar sin duplicar tu solicitud.');
+    }
 }
 
 /**
- * Renderiza la tabla de aprobaciones del admin en tiempo real
+ * Renderiza la tabla de aprobaciones del admin en tiempo real (solo solicitudes pendientes)
  */
 function renderAdminPendingPaymentsTable() {
     const tableBody = document.getElementById('admin-pending-payments-table-body');
@@ -6978,7 +7459,9 @@ function renderAdminPendingPaymentsTable() {
 
     tableBody.innerHTML = '';
 
-    if (pendingPaymentRequests.length === 0) {
+    const onlyPending = (pendingPaymentRequests || []).filter(r => (r.status || 'pendiente').toLowerCase() === 'pendiente');
+
+    if (onlyPending.length === 0) {
         tableBody.innerHTML = `
             <tr>
                 <td colspan="7" style="text-align: center; padding: 30px; color: var(--text-muted);">
@@ -6993,22 +7476,19 @@ function renderAdminPendingPaymentsTable() {
     }
 
     if (counter) {
-        counter.innerText = `${pendingPaymentRequests.length} PENDIENTE${pendingPaymentRequests.length > 1 ? 'S' : ''}`;
+        counter.innerText = `${onlyPending.length} PENDIENTE${onlyPending.length > 1 ? 'S' : ''}`;
     }
 
-    const conversion = activeCurrency === 'GTQ' ? exchangeRate : 1;
-    const currencySym = activeCurrency === 'GTQ' ? 'Q' : '$';
-
-    pendingPaymentRequests.forEach((req, idx) => {
+    onlyPending.forEach((req) => {
         const row = document.createElement('tr');
-
-        const amt = req.totalGTQ / exchangeRate * conversion;
-        const totalFormatted = `${currencySym}${formatNumber(amt.toFixed(2))}`;
+        const gtqFormatted = `Q${formatNumber(Number(req.totalGTQ || 0).toFixed(2))}`;
+        const usdFormatted = `$${formatNumber(Number(req.totalUSD || 0).toFixed(2))} USD`;
 
         row.innerHTML = `
             <td style="text-align: left; padding: 10px; vertical-align: middle;">
                 <strong class="text-white">${req.clientName}</strong><br>
-                <span class="sub-title font-mono" style="font-size: 0.6rem; color: var(--text-muted);">${req.clientEmail}</span>
+                <span class="sub-title font-mono" style="font-size: 0.65rem; color: var(--text-secondary);">${req.clientEmail}</span>
+                ${req.bankReference ? `<div class="font-mono" style="font-size: 0.62rem; color: var(--cyan);">Boleta: ${req.bankReference}</div>` : ''}
             </td>
             <td style="text-align: center; padding: 10px; vertical-align: middle;">
                 <span class="text-purple" style="font-weight: bold;">${req.concept}</span>
@@ -7016,21 +7496,25 @@ function renderAdminPendingPaymentsTable() {
             <td style="text-align: center; padding: 10px; vertical-align: middle;">
                 <span style="color: #fff;">${req.months} Mes${req.months > 1 ? 'es' : ''}</span>
             </td>
-            <td style="text-align: right; padding: 10px; vertical-align: middle; font-weight: bold; color: var(--neon-emerald); font-size: 0.75rem;" class="font-mono">
-                ${totalFormatted}
+            <td style="text-align: right; padding: 10px; vertical-align: middle; font-weight: bold; color: var(--neon-emerald); font-size: 0.78rem;" class="font-mono">
+                <div>${gtqFormatted}</div>
+                <div style="font-size: 0.64rem; color: var(--text-secondary);">${usdFormatted}</div>
             </td>
             <td style="text-align: center; padding: 10px; vertical-align: middle;">
-                <button class="btn btn-outline font-mono" style="padding: 3px 8px; font-size: 0.58rem; color: var(--cyan); border-color: rgba(0, 240, 255, 0.4); background: rgba(0,240,255,0.02); cursor: pointer;" onclick="showReceiptLightbox('${req.id}')">
-                    👁️ VER FOTO
+                <button class="btn btn-outline font-mono" style="padding: 4px 9px; font-size: 0.64rem; color: var(--cyan); border-color: rgba(0, 240, 255, 0.45); background: rgba(0,240,255,0.06); cursor: pointer;" onclick="showReceiptLightbox('${req.id}')">
+                    👁️ VER COMPROBANTE
                 </button>
             </td>
             <td style="text-align: center; padding: 10px; vertical-align: middle;">
-                <span class="status-badge-pending-auth" style="font-size: 0.6rem; padding: 2px 6px; border-radius: 4px; font-weight: bold; color: #ff9500; background: rgba(255,149,0,0.1); border: 1px solid rgba(255,149,0,0.3); text-shadow: 0 0 5px rgba(255,149,0,0.2);">PENDIENTE</span>
+                <span class="status-badge-pending-auth" style="font-size: 0.62rem; padding: 3px 8px; border-radius: 4px; font-weight: bold; color: #ff9500; background: rgba(255,149,0,0.12); border: 1px solid rgba(255,149,0,0.35);">PENDIENTE</span>
             </td>
             <td style="text-align: right; padding: 10px; vertical-align: middle;">
-                <div style="display: flex; gap: 8px; align-items: center; justify-content: flex-end;">
-                    <button class="btn btn-outline font-mono" style="padding: 3px 8px; font-size: 0.58rem; color: var(--green); border-color: rgba(0, 255, 102, 0.4); background: rgba(0,255,102,0.02); cursor: pointer; font-weight: bold;" onclick="approvePendingPayment('${req.id}')">
-                        ✓ APROBAR PAGO
+                <div style="display: flex; gap: 6px; align-items: center; justify-content: flex-end; flex-wrap: wrap;">
+                    <button class="btn btn-outline font-mono" style="padding: 4px 9px; font-size: 0.64rem; color: var(--green); border-color: rgba(0, 255, 102, 0.5); background: rgba(0,255,102,0.08); cursor: pointer; font-weight: bold;" onclick="approvePendingPayment('${req.id}')">
+                        ✓ APROBAR
+                    </button>
+                    <button class="btn btn-outline font-mono" style="padding: 4px 9px; font-size: 0.64rem; color: var(--red); border-color: rgba(255, 55, 95, 0.5); background: rgba(255,55,95,0.08); cursor: pointer; font-weight: bold;" onclick="rejectPendingPayment('${req.id}')">
+                        ✕ RECHAZAR
                     </button>
                 </div>
             </td>
@@ -7044,22 +7528,43 @@ function renderAdminPendingPaymentsTable() {
 }
 
 /**
- * Abre el Lightbox de previsualización del comprobante para el admin
+ * Abre el Lightbox de previsualización del comprobante (soporta Storage privado firmado + Base64)
  */
-function showReceiptLightbox(reqId) {
+async function showReceiptLightbox(reqId) {
     const req = pendingPaymentRequests.find(r => r.id === reqId);
     if (!req) return;
 
     const lightbox = document.getElementById('admin-receipt-lightbox');
     const img = document.getElementById('receipt-lightbox-img');
     const title = document.getElementById('receipt-lightbox-title');
+    if (!lightbox || !img || !title) return;
 
-    if (lightbox && img && title) {
-        img.src = req.receipt;
-        title.innerText = `Comprobante de ${req.clientName} (${req.concept})`;
-        lightbox.classList.remove('hidden'); // Corrección del bug de superposición
-        lightbox.classList.add('active');
+    let displaySrc = req.receipt || '';
+    const storagePrefix = 'storage://payment-receipts/';
+    const storagePath = req.receiptPath || (displaySrc.startsWith(storagePrefix) ? displaySrc.slice(storagePrefix.length) : null);
+
+    if (storagePath && isSupabaseActive && supabaseClient) {
+        try {
+            const { data: signed, error: signErr } = await supabaseClient.storage
+                .from('payment-receipts')
+                .createSignedUrl(storagePath, 300);
+            if (!signErr && signed && signed.signedUrl) {
+                displaySrc = signed.signedUrl;
+            }
+        } catch (err) {
+            console.error('Error al generar URL firmada del comprobante:', err);
+        }
     }
+
+    if (displaySrc.endsWith('.pdf') || displaySrc.startsWith('data:application/pdf')) {
+        window.open(displaySrc, '_blank', 'noopener,noreferrer');
+        return;
+    }
+
+    img.src = displaySrc;
+    title.innerText = `Comprobante de ${req.clientName} (${req.concept})`;
+    lightbox.classList.remove('hidden');
+    lightbox.classList.add('active');
 }
 
 /**
@@ -7296,7 +7801,11 @@ async function syncPendingPaymentRequests() {
                     totalUSD: parseFloat(row.total_usd || 0),
                     totalGTQ: parseFloat(row.total_gtq || 0),
                     receipt: row.receipt,
-                    status: row.status,
+                    receiptPath: row.receipt_path || null,
+                    bankReference: row.bank_reference || '',
+                    status: (row.status || 'pendiente').toLowerCase(),
+                    reviewedAt: row.reviewed_at || null,
+                    adminNotes: row.admin_notes || '',
                     timestamp: row.timestamp
                 }));
                 savePendingPaymentsLocally();
@@ -7310,7 +7819,53 @@ async function syncPendingPaymentRequests() {
 }
 
 /**
- * Aprueba una solicitud de pago pendiente de transferencia bancaria
+ * Rechaza una solicitud de pago pendiente (solo administrador) registrando motivo
+ */
+async function rejectPendingPayment(reqId) {
+    const req = pendingPaymentRequests.find(r => r.id === reqId);
+    if (!req) return;
+
+    const reason = prompt(`Indica el motivo del rechazo para el pago #${req.id} de ${req.clientName} (ej. comprobante ilegible o monto incompleto):`, 'Comprobante no coincide con el monto oficial');
+    if (reason === null) return;
+
+    const nowIso = new Date().toISOString();
+    let serverHandled = false;
+
+    if (isSupabaseActive && supabaseClient) {
+        const rpcRes = await supabaseClient.rpc('approve_payment_request', {
+            p_request_id: req.id,
+            p_approve: false,
+            p_admin_notes: reason.trim()
+        });
+        if (!rpcRes.error) {
+            serverHandled = true;
+        } else {
+            const { error: updErr } = await supabaseClient
+                .from('payment_requests')
+                .update({ status: 'rechazado' })
+                .eq('id', req.id);
+            if (!updErr) serverHandled = true;
+            else alert(`⚠️ No se pudo rechazar en Supabase: ${updErr.message}`);
+        }
+    } else {
+        serverHandled = true;
+    }
+
+    if (serverHandled) {
+        req.status = 'rechazado';
+        req.reviewedAt = nowIso;
+        req.adminNotes = reason.trim();
+        savePendingPaymentsLocally();
+        renderAdminPendingPaymentsTable();
+        renderUserMembershipStatusUI();
+        if (typeof appendAdminLog === 'function') {
+            appendAdminLog("SAAS", `pago_rechazado: Solicitud ${req.id} de ${req.clientName} rechazada (${reason.trim()}).`, false);
+        }
+    }
+}
+
+/**
+ * Aprueba una solicitud de pago pendiente de transferencia bancaria (activación exclusiva por administrador)
  */
 async function approvePendingPayment(reqId) {
     const reqIndex = pendingPaymentRequests.findIndex(r => r.id === reqId);
@@ -7318,105 +7873,124 @@ async function approvePendingPayment(reqId) {
 
     const req = pendingPaymentRequests[reqIndex];
 
-    if (confirm(`¿Estás seguro de que deseas APROBAR el pago transaccional #${req.id} de ${req.clientName} por un monto de Q${req.totalGTQ.toFixed(2)} (${req.concept})?`)) {
+    if (confirm(`¿Estás seguro de que deseas APROBAR el pago transaccional #${req.id} de ${req.clientName} por un monto de Q${Number(req.totalGTQ || 0).toFixed(2)} (${req.concept})?`)) {
 
-        // 1. Eliminar solicitud de local
-        pendingPaymentRequests.splice(reqIndex, 1);
-        savePendingPaymentsLocally();
+        const nowDate = new Date();
+        const nowIso = nowDate.toISOString();
+        const months = parseInt(req.months, 10) || 1;
+        const expiresDate = new Date(nowDate);
+        expiresDate.setMonth(expiresDate.getMonth() + months);
+        const expiresIso = expiresDate.toISOString();
 
-        // 2. En lugar de borrar la solicitud, la marcamos como aprobada para que el propio cliente pueda auto-activarse (bypass RLS)
-        if (isSupabaseActive && supabaseClient) {
-            try {
-                await supabaseClient.from('payment_requests').update({ status: 'aprobado' }).eq('id', req.id);
-            } catch (dbErr) {
-                console.warn("Error al marcar pago como aprobado en Supabase payment_requests:", dbErr);
-            }
-        }
-
-        // 3. Actualizar balance de ingresos SaaS del admin
-        adminMonthlyRevenueUSD += req.totalUSD;
-
-        // 4. Si el concepto es suscripción, actualizar el plan del cliente.
-        const isSub = req.concept.startsWith('Suscripción');
-        const planKey = req.planKey;
-
+        const isSub = req.concept && req.concept.startsWith('Suscripción');
+        const planKey = (req.planKey || 'pro').toLowerCase();
         let dbPlan = 'Pro';
         if (planKey === 'basico') dbPlan = 'Basico';
         else if (planKey === 'pro') dbPlan = 'Pro';
         else if (planKey === 'vip') dbPlan = 'VIP';
         else if (planKey === 'premium') dbPlan = 'Premium';
+        const cyclePeriod = months === 12 ? 'anual' : 'mensual';
 
-        const client = b2bClients.find(c => c.email.toLowerCase() === req.clientEmail.toLowerCase() || c.id === req.clientId);
+        // 1. Aprobar en servidor mediante RPC seguro (approve_payment_request) con fallback compatible
+        if (isSupabaseActive && supabaseClient) {
+            try {
+                const rpcRes = await supabaseClient.rpc('approve_payment_request', {
+                    p_request_id: req.id,
+                    p_approve: true,
+                    p_admin_notes: 'Pago verificado y aprobado por administración ValorGT'
+                });
+
+                if (rpcRes.error) {
+                    const rpcMissing = rpcRes.error.code === 'PGRST202' || rpcRes.error.code === '42883' || /Could not find the function|function .* does not exist/i.test(rpcRes.error.message || '');
+                    if (!rpcMissing) {
+                        alert(`⚠️ El servidor rechazó la aprobación: ${rpcRes.error.message}`);
+                        return;
+                    }
+
+                    // Fallback si el script SQL aún no se ha ejecutado en Supabase
+                    await supabaseClient.from('payment_requests').update({ status: 'aprobado' }).eq('id', req.id);
+
+                    const updatePayload = {
+                        status: 'activo',
+                        billing_period: cyclePeriod
+                    };
+                    if (isSub) updatePayload.plan = dbPlan;
+
+                    const { error: profErr } = await supabaseClient
+                        .from('profiles')
+                        .update(updatePayload)
+                        .eq('id', req.clientId);
+
+                    if (profErr) {
+                        alert(`⚠️ Se marcó el pago como aprobado, pero faltan permisos de administrador en RLS para activar profiles (${profErr.message}). Ejecuta supabase_payment_security_hardening.sql en Supabase.`);
+                    }
+                }
+            } catch (dbErr) {
+                console.error("Error al aprobar pago en Supabase:", dbErr);
+                alert(`⚠️ Error de red al aprobar en Supabase: ${dbErr.message || dbErr}`);
+                return;
+            }
+        }
+
+        // 2. Actualizar registro local (sin borrar historial)
+        req.status = 'aprobado';
+        req.reviewedAt = nowIso;
+        savePendingPaymentsLocally();
+
+        // 3. Actualizar balance de ingresos SaaS del admin
+        adminMonthlyRevenueUSD += Number(req.totalUSD || 0);
+
+        const client = b2bClients.find(c => (c.email && req.clientEmail && c.email.toLowerCase() === req.clientEmail.toLowerCase()) || c.id === req.clientId);
 
         if (client) {
             client.status = 'Activo';
+            client.billing_period = cyclePeriod;
+            client.subscription_started_at = nowIso;
+            client.subscription_expires_at = expiresIso;
+            client.last_payment_approved_at = nowIso;
             if (isSub) {
-                if ((client.role || '').toLowerCase() === 'inversionista') {
-                    client.plan = 'Premium';
-                } else {
-                    client.plan = dbPlan;
-                }
+                client.plan = dbPlan;
 
                 if (loggedInB2bClient && loggedInB2bClient.id === client.id) {
                     activeB2bPlan = client.plan.toLowerCase();
                     loggedInB2bClient.plan = client.plan;
                     loggedInB2bClient.status = 'Activo';
+                    loggedInB2bClient.billing_period = cyclePeriod;
+                    loggedInB2bClient.subscription_started_at = nowIso;
+                    loggedInB2bClient.subscription_expires_at = expiresIso;
+                    loggedInB2bClient.last_payment_approved_at = nowIso;
 
-                    const partnerLevelEl = document.getElementById('commercial-partner-level');
-                    if (partnerLevelEl) {
-                        partnerLevelEl.innerText = (client.plan === 'VIP' || client.plan === 'Premium') ? (((client.role || '').toLowerCase() === 'inversionista') ? "Inversionista Premium" : "Inmobiliaria Premium") : (client.plan === 'Pro' ? (((client.role || '').toLowerCase() === 'inversionista') ? "Inversionista Pro" : "Inmobiliaria Pro") : "Agente Individual");
-                    }
-
+                    updateB2bPartnerLevelBadge();
                     updateLockOverlaysState();
                     localStorage.setItem('valorgt_active_b2b_client', JSON.stringify(loggedInB2bClient));
                     syncCommercialPricingGridUI();
                     renderB2bAgentProfile();
+                    renderUserMembershipStatusUI();
                 }
             }
             localStorage.setItem('b2b_clients_local', JSON.stringify(b2bClients));
         }
 
-        // Actualizar en Supabase
-        if (isSupabaseActive && supabaseClient) {
+        // 4. Acreditar comisión de referido si aplica
+        if (isSupabaseActive && supabaseClient && isSub) {
             try {
-                const updatePayload = { status: 'activo' };
-                if (isSub) {
-                    updatePayload.plan = (client && (client.role || '').toLowerCase() === 'inversionista') ? 'Premium' : dbPlan;
+                const { data: profData } = await supabaseClient.from('profiles').select('referred_by').eq('id', req.clientId).maybeSingle();
+                if (profData && profData.referred_by) {
+                    const referrerId = profData.referred_by;
+                    const xautPrice = currentAirdropXautPrice || 2380.00;
+                    const commissionUSD = Number(req.totalUSD || 0) * 0.05;
+                    const commissionXAUt = commissionUSD / xautPrice;
+
+                    const { data: refProfile } = await supabaseClient.from('profiles').select('usdt_balance').eq('id', referrerId).maybeSingle();
+                    if (refProfile) {
+                        const currentBalance = parseFloat(refProfile.usdt_balance || 0);
+                        const newBalance = currentBalance + commissionXAUt;
+                        await supabaseClient.from('profiles').update({ usdt_balance: newBalance }).eq('id', referrerId);
+                        console.log(`🪙 [Referidos Admin] Acreditado 5% de comisión (${commissionXAUt.toFixed(6)} XAUt) al patrocinador ${referrerId}`);
+                    }
                 }
-
-                supabaseClient.from('profiles').update(updatePayload).eq('id', req.clientId)
-                    .then(async ({ error }) => {
-                        if (error) {
-                            console.warn("La actualización directa de perfil falló (bloqueado por políticas RLS). Se utilizará la auto-activación por el cliente:", error.message);
-                        } else {
-                            console.log("Perfil actualizado exitosamente a activo en Supabase.");
-
-                            // ACREDITAR COMISIÓN AL REFERENTE
-                            if (isSub) {
-                                try {
-                                    const { data: profData } = await supabaseClient.from('profiles').select('referred_by').eq('id', req.clientId).maybeSingle();
-                                    if (profData && profData.referred_by) {
-                                        const referrerId = profData.referred_by;
-                                        const xautPrice = currentAirdropXautPrice || 2380.00;
-                                        const commissionUSD = req.totalUSD * 0.05;
-                                        const commissionXAUt = commissionUSD / xautPrice;
-
-                                        const { data: refProfile } = await supabaseClient.from('profiles').select('usdt_balance').eq('id', referrerId).maybeSingle();
-                                        if (refProfile) {
-                                            const currentBalance = parseFloat(refProfile.usdt_balance || 0);
-                                            const newBalance = currentBalance + commissionXAUt;
-                                            await supabaseClient.from('profiles').update({ usdt_balance: newBalance }).eq('id', referrerId);
-                                            console.log(`🪙 [Referidos Admin] Acreditado 5% de comisión (${commissionXAUt.toFixed(6)} XAUt) al patrocinador ${referrerId}`);
-                                        }
-                                    }
-                                } catch (commissionErr) {
-                                    console.error("Error al acreditar comisión en aprobación bancaria:", commissionErr);
-                                }
-                            }
-                        }
-                    });
-            } catch (dbErr) {
-                console.warn("Fallo al actualizar el perfil en Supabase profiles:", dbErr);
+            } catch (commissionErr) {
+                console.error("Error al acreditar comisión en aprobación bancaria:", commissionErr);
             }
         }
 
@@ -7944,6 +8518,7 @@ async function handleRegistrationFormSubmit(event) {
         phone: phone,
         email: email,
         plan: selectedPlanName,
+        billing_period: signupBillingPeriod,
         isFounderPremium: (!isOwnerRole && isPromoActive) ? true : false,
         is_founder_premium: (!isOwnerRole && isPromoActive) ? true : false,
         status: initialStatus,
@@ -8016,10 +8591,12 @@ async function handleRegistrationFormSubmit(event) {
         appendAdminLog("SAAS", `billing_node: Nuevo usuario ${newClient.name} (${newClient.company}) registrado en plan ${selectedPlanName.toUpperCase()} (Estado: ${initialStatus}).`, false);
     }
 
-    // Auto-login al usuario
+    // Auto-login al usuario conservando perfil, plan y ciclo de facturación exactos
     isCommercialAuthenticated = true;
     loggedInB2bClient = newClient;
     activeB2bPlan = selectedPlanKey;
+    billingPeriod = signupBillingPeriod;
+    persistSignupSelection({ role: role, plan: selectedPlanKey, billingPeriod: signupBillingPeriod });
     localStorage.setItem('valorgt_active_b2b_client', JSON.stringify(newClient));
 
     const partnerLevelEl = document.getElementById('commercial-partner-level');
@@ -13251,28 +13828,42 @@ function switchPublicPlansProfile(profile) {
 }
 
 /**
- * Permite pre-seleccionar un plan de suscripción en el formulario de registro comercial.
+ * Permite pre-seleccionar un plan de suscripción conservando perfil, plan y ciclo mensual/anual.
  * @param {string} planKey - Plan seleccionado ('basico' | 'pro' | 'vip' | 'premium').
  */
 function selectPublicPlanForSignup(planKey) {
-    // Cerrar modal de Home si estuviera abierto
     if (typeof closeHomeInfoModal === 'function') {
         closeHomeInfoModal();
     }
 
-    // 1. Redirigir a la Consola Comercial
+    const selectedRole = (typeof activePlansProfile !== 'undefined' && activePlansProfile === 'inversionista')
+        ? 'inversionista'
+        : 'agente';
+    const targetKey = (planKey === 'premium' || planKey === 'vip') ? 'premium' : 'pro';
+    const isAnnual = billingPeriod === 'anual';
+
+    signupBillingPeriod = isAnnual ? 'anual' : 'mensual';
+    persistSignupSelection({ role: selectedRole, plan: targetKey, billingPeriod: signupBillingPeriod });
+
     switchView('commercial');
 
-    // 2. Si no está autenticado, alternar a la pestaña de registro y pre-seleccionar el plan
     if (!isCommercialAuthenticated) {
         switchLoginTab('signup');
 
-        const targetKey = (planKey === 'premium' || planKey === 'vip') ? 'premium' : 'pro';
-        const priceUSD = targetKey === 'premium' ? 65 : 30;
+        setSignupRole(selectedRole);
+        toggleInitSignupBillingCycle(isAnnual);
         selectSignupPlanCard(targetKey);
-        selectSignupPlan(targetKey, priceUSD);
 
-        // Desplazamiento visual suave
+        if (typeof signupAiState !== 'undefined') {
+            signupAiState.role = selectedRole;
+            signupAiState.plan = targetKey;
+            signupAiState.billingPeriod = signupBillingPeriod;
+            signupAiState.initialized = false;
+            initSignupAiAssistant(true);
+        }
+
+        updateSignupExactSummary();
+
         setTimeout(() => {
             const signupForm = document.getElementById('commercial-signup-form');
             if (signupForm) {
@@ -13280,8 +13871,11 @@ function selectPublicPlanForSignup(planKey) {
             }
         }, 100);
     } else {
+        if (loggedInB2bClient) {
+            loggedInB2bClient.billing_period = signupBillingPeriod;
+        }
         switchCommercialTab('suscripcion');
-        openPlanPayment(planKey);
+        openPlanPayment(targetKey);
     }
 }
 
@@ -14067,81 +14661,60 @@ function setSignupRole(role) {
             planSelect.value = 'pro';
         }
     }
+
+    const currentPlan = (planSelect && planSelect.value) || (role === 'propietario' ? 'propietario' : 'pro');
+    persistSignupSelection({ role, plan: currentPlan, billingPeriod: signupBillingPeriod });
+    if (typeof updateSignupExactSummary === 'function') updateSignupExactSummary();
 }
 
 /**
- * Selecciona una tarjeta de plan de forma interactiva y sincroniza el select oculto
- * @param {string} planKey - 'basico' | 'pro' | 'vip' | 'premium'
+ * Alterna ciclo mensual/anual (-15%) en el registro y actualiza precios y resumen exacto
  */
-function toggleInitSignupBillingCycle(isAnnual) {
-    // Sincronizar el estado del selector global de registro
-    toggleSignupBillingCycle(isAnnual);
-
-    // Sincronizar el checkbox de la pantalla inicial
+function toggleInitSignupBillingCycle(isAnnualArg) {
     const initCheckbox = document.getElementById('init-signup-billing-cycle-checkbox');
+    const isAnnual = (typeof isAnnualArg === 'boolean')
+        ? isAnnualArg
+        : Boolean(initCheckbox && initCheckbox.checked);
+
+    toggleSignupBillingCycle(isAnnual);
+    billingPeriod = isAnnual ? 'anual' : 'mensual';
+
     if (initCheckbox) {
         initCheckbox.checked = isAnnual;
     }
 
-    const initMensualLbl = document.getElementById('init-signup-billing-cycle-mensual-lbl');
-    const initAnualLbl = document.getElementById('init-signup-billing-cycle-anual-lbl');
+    const initMensualLbl = document.getElementById('init-signup-billing-mensual-lbl') || document.getElementById('init-signup-billing-cycle-mensual-lbl');
+    const initAnualLbl = document.getElementById('init-signup-billing-anual-lbl') || document.getElementById('init-signup-billing-cycle-anual-lbl');
     if (initMensualLbl && initAnualLbl) {
-        if (isAnnual) {
-            initMensualLbl.classList.remove('active');
-            initMensualLbl.style.color = 'var(--text-muted)';
-            initMensualLbl.style.opacity = '0.6';
-            initMensualLbl.style.fontWeight = 'normal';
-
-            initAnualLbl.classList.add('active');
-            initAnualLbl.style.color = 'var(--cyan)';
-            initAnualLbl.style.opacity = '0.9';
-            initAnualLbl.style.fontWeight = 'bold';
-        } else {
-            initMensualLbl.classList.add('active');
-            initMensualLbl.style.color = 'var(--cyan)';
-            initMensualLbl.style.opacity = '0.9';
-            initMensualLbl.style.fontWeight = 'bold';
-
-            initAnualLbl.classList.remove('active');
-            initAnualLbl.style.color = 'var(--text-muted)';
-            initAnualLbl.style.opacity = '0.6';
-            initAnualLbl.style.fontWeight = 'normal';
-        }
+        initMensualLbl.classList.toggle('active', !isAnnual);
+        initAnualLbl.classList.toggle('active', isAnnual);
+        initMensualLbl.style.color = !isAnnual ? 'var(--cyan)' : 'var(--text-muted)';
+        initAnualLbl.style.color = isAnnual ? 'var(--cyan)' : 'var(--text-muted)';
     }
 
-    // Actualizar precios e indicación de las tarjetas iniciales de membresía
-    const cardsPrices = {
-        pro: { gtq: 235, usd: 30, badge: 'PLAN PRO', title: 'Plan Pro', subtitle: 'Motor IA + Catálogo (Sin Billetera XAUt)', colorClass: 'var(--cyan)' },
-        premium: { gtq: 505, usd: 65, badge: 'PLAN PREMIUM GOLD', title: 'Plan Premium', subtitle: 'Todo Pro + Cartera de Oro XAUt & Beneficios Gold', colorClass: '#ffd700' }
-    };
+    // Actualizar precios visibles en tarjetas de Pro y Premium
+    const proPricing = getOfficialPlanPricing('pro', isAnnual ? 12 : 1, false);
+    const premPricing = getOfficialPlanPricing('premium', isAnnual ? 12 : 1, false);
 
-    Object.keys(cardsPrices).forEach(key => {
-        const cardObj = cardsPrices[key];
-        let priceGtq = cardObj.gtq;
-        let priceUsd = cardObj.usd;
-        if (isAnnual) {
-            priceGtq = Math.round(priceGtq * 0.85);
-            priceUsd = Number((priceUsd * 0.85).toFixed(2));
-        }
+    const proGtqEl = document.getElementById('signup-card-pro-price-gtq');
+    const proUsdEl = document.getElementById('signup-card-pro-price-usd');
+    const premGtqEl = document.getElementById('signup-card-premium-price-gtq');
+    const premUsdEl = document.getElementById('signup-card-premium-price-usd');
 
-        const card = document.getElementById(`plan-card-signup-${key}`);
-        if (card) {
-            const isPremium = key === 'premium';
-            const badgeBorder = isPremium ? 'rgba(255, 215, 0, 0.4)' : 'rgba(0, 240, 255, 0.3)';
-            const badgeBg = isPremium ? 'rgba(255, 215, 0, 0.15)' : 'rgba(0, 240, 255, 0.15)';
+    if (proGtqEl && proUsdEl) {
+        proGtqEl.innerText = isAnnual ? `Q${formatNumber(proPricing.totalGTQ.toFixed(2))} / Año` : 'Q235 / Mes';
+        proUsdEl.innerText = isAnnual ? `$${formatNumber(proPricing.totalUSD.toFixed(2))} USD / Año (-15%)` : '$30 USD / Mes';
+    }
+    if (premGtqEl && premUsdEl) {
+        premGtqEl.innerText = isAnnual ? `Q${formatNumber(premPricing.totalGTQ.toFixed(2))} / Año` : 'Q505 / Mes';
+        premUsdEl.innerText = isAnnual ? `$${formatNumber(premPricing.totalUSD.toFixed(2))} USD / Año (-15%)` : '$65 USD / Mes';
+    }
 
-            card.innerHTML = `
-                ${isPremium ? `<div class="active-ribbon" style="font-size: 0.48rem; padding: 2px 8px; top: -6px; right: 8px; background: linear-gradient(135deg, #ffd700, #bf5af2); color: #000; font-weight: 800;">CON BILLETERA XAUT</div>` : ''}
-                <span class="plan-card-badge" style="background: ${badgeBg}; color: ${cardObj.colorClass}; border: 1px solid ${badgeBorder};">${cardObj.badge}</span>
-                <span style="font-size: 0.85rem; font-weight: bold; margin-top: 4px; color: #fff;">${cardObj.title}</span>
-                <span style="font-size: 0.62rem; color: ${isPremium ? '#ffd700' : 'var(--text-muted)'}; margin-top: 2px;">${cardObj.subtitle}</span>
-                <span class="plan-card-price" style="font-size: 0.9rem; font-weight: bold; color: ${cardObj.colorClass}; margin-top: 6px; display: flex; flex-direction: column; gap: 2px;">
-                    <span>Q${priceGtq} / Mes</span>
-                    <span style="font-size: 0.68rem; color: var(--neon-emerald); font-weight: bold;">$${priceUsd} USD / Mes</span>
-                </span>
-            `;
-        }
-    });
+    persistSignupSelection({ billingPeriod: signupBillingPeriod });
+    if (typeof signupAiState !== 'undefined') {
+        signupAiState.billingPeriod = signupBillingPeriod;
+    }
+    if (typeof updateSignupExactSummary === 'function') updateSignupExactSummary();
 }
 
 function selectSignupPlanCard(planKey) {
@@ -14151,7 +14724,6 @@ function selectSignupPlanCard(planKey) {
     }
     selectSignupPlan(planKey, planKey === 'premium' ? 65 : 30);
 
-    // Lista de todas las tarjetas de plan visuales
     const cards = ['basico', 'pro', 'vip', 'premium'];
     cards.forEach(key => {
         const card = document.getElementById(`plan-card-signup-${key}`);
@@ -14167,6 +14739,9 @@ function selectSignupPlanCard(planKey) {
             }
         }
     });
+
+    persistSignupSelection({ plan: planKey, billingPeriod: signupBillingPeriod });
+    if (typeof updateSignupExactSummary === 'function') updateSignupExactSummary();
 }
 
 /**
@@ -17088,20 +17663,36 @@ function initSignupAiAssistant(forceReset = false) {
         return;
     }
 
-    const preselectedPlan = (document.getElementById('com-signup-plan') && document.getElementById('com-signup-plan').value) || 'pro';
+    const persisted = getPersistedSignupSelection();
+    const preselectedRole = (document.getElementById('com-signup-type') && document.getElementById('com-signup-type').value) || persisted.role || 'agente';
+    const preselectedPlan = preselectedRole === 'propietario'
+        ? 'propietario'
+        : ((document.getElementById('com-signup-plan') && document.getElementById('com-signup-plan').value) || persisted.plan || 'pro');
+    const preselectedCycle = (typeof signupBillingPeriod !== 'undefined' && signupBillingPeriod === 'anual')
+        ? 'anual'
+        : (persisted.billingPeriod || 'mensual');
+
+    signupBillingPeriod = preselectedCycle;
+
+    const previewPricing = getOfficialPlanPricing(preselectedPlan, preselectedCycle === 'anual' ? 12 : 1, false);
+    const selectionSummaryNote = preselectedRole === 'propietario'
+        ? `Selección guardada: <strong>Propietario Directo</strong> • <strong>Plan Gratuito (Q0 / $0 USD)</strong>.`
+        : `Selección guardada: <strong>${getRoleDisplayLabel(preselectedRole)}</strong> • <strong>${previewPricing.planLabel}</strong> • <strong>${preselectedCycle === 'anual' ? 'Anual (-15%)' : 'Mensual'}</strong> (Q${formatNumber(previewPricing.totalGTQ.toFixed(2))} / $${formatNumber(previewPricing.totalUSD.toFixed(2))} USD).`;
+
     signupAiState = {
         initialized: true,
         step: 1,
-        role: 'agente',
+        role: preselectedRole,
         name: '',
         email: '',
         phone: '',
         pass: '',
         plan: preselectedPlan,
+        billingPeriod: preselectedCycle,
         messages: [
             {
                 sender: 'ai',
-                text: '¡Hola! Soy tu Asistente IA de ValorGT 🤖. Te ayudaré a crear tu perfil paso a paso en menos de 1 minuto.<br><br><strong>Paso 1:</strong> ¿Cómo deseas operar en la plataforma?'
+                text: `¡Hola! Soy tu Asistente IA de ValorGT 🤖. Te ayudaré a crear tu perfil paso a paso.<br><div style="margin-top:6px; padding:6px 10px; border-radius:6px; background:rgba(0,240,255,0.08); border:1px solid rgba(0,240,255,0.25); font-size:0.78rem; color:var(--text-secondary);">${selectionSummaryNote}</div><br><strong>Paso 1:</strong> Confirma o elige cómo deseas operar:`
             }
         ]
     };
@@ -17217,22 +17808,58 @@ function renderSignupAiControls() {
             `;
         } else {
             const isPrem = signupAiState.plan === 'premium';
+            const isAnnual = (signupAiState.billingPeriod || signupBillingPeriod) === 'anual';
+            const pricing = getOfficialPlanPricing(isPrem ? 'premium' : 'pro', isAnnual ? 12 : 1, false);
             controls.innerHTML = `
                 <div style="display: flex; flex-direction: column; gap: 10px;">
+                    <!-- Selector Mensual / Anual (-15%) conservado en el asistente -->
+                    <div style="display: flex; gap: 8px; background: rgba(0,0,0,0.45); padding: 4px; border-radius: 8px; border: 1px solid rgba(0,240,255,0.25);">
+                        <button type="button" onclick="selectSignupAiBilling('mensual')" style="flex: 1; padding: 8px; border-radius: 6px; border: 1px solid ${!isAnnual ? 'var(--cyan)' : 'transparent'}; background: ${!isAnnual ? 'rgba(0,240,255,0.16)' : 'transparent'}; color: ${!isAnnual ? '#fff' : 'var(--text-secondary)'}; font-family: var(--font-mono); font-size: 0.74rem; font-weight: 700; cursor: pointer;">
+                            Mensual (1 mes)
+                        </button>
+                        <button type="button" onclick="selectSignupAiBilling('anual')" style="flex: 1; padding: 8px; border-radius: 6px; border: 1px solid ${isAnnual ? 'var(--green)' : 'transparent'}; background: ${isAnnual ? 'rgba(0,255,102,0.14)' : 'transparent'}; color: ${isAnnual ? '#fff' : 'var(--text-secondary)'}; font-family: var(--font-mono); font-size: 0.74rem; font-weight: 700; cursor: pointer;">
+                            Anual (12 meses • -15% OFF)
+                        </button>
+                    </div>
+
                     <div style="display: flex; gap: 10px; flex-wrap: wrap;">
-                        <div onclick="selectSignupAiPlan('pro')" style="flex: 1; min-width: 200px; cursor: pointer; padding: 12px; border-radius: 8px; border: 1.5px solid ${!isPrem ? 'var(--cyan)' : 'rgba(255,255,255,0.12)'}; background: ${!isPrem ? 'rgba(0, 240, 255, 0.1)' : 'rgba(0,0,0,0.35)'};">
+                        <div onclick="selectSignupAiPlan('pro')" style="flex: 1; min-width: 190px; cursor: pointer; padding: 12px; border-radius: 8px; border: 1.5px solid ${!isPrem ? 'var(--cyan)' : 'rgba(255,255,255,0.14)'}; background: ${!isPrem ? 'rgba(0, 240, 255, 0.12)' : 'rgba(0,0,0,0.35)'};">
                             <div class="font-mono" style="font-size: 0.7rem; color: var(--cyan); font-weight: bold;">🟦 PLAN PRO</div>
                             <div style="font-size: 0.92rem; color: #fff; font-weight: bold; margin-top: 2px;">Q235/mes ($30 USD)</div>
-                            <div style="font-size: 0.7rem; color: var(--text-muted); margin-top: 2px;">Motor IA + Catálogo (Sin Cartera XAUt)</div>
+                            <div style="font-size: 0.7rem; color: var(--text-secondary); margin-top: 2px;">Motor IA + Catálogo</div>
                         </div>
-                        <div onclick="selectSignupAiPlan('premium')" style="flex: 1; min-width: 200px; cursor: pointer; padding: 12px; border-radius: 8px; border: 1.5px solid ${isPrem ? '#ffd700' : 'rgba(255, 215, 0, 0.25)'}; background: ${isPrem ? 'rgba(255, 215, 0, 0.12)' : 'rgba(0,0,0,0.35)'};">
+                        <div onclick="selectSignupAiPlan('premium')" style="flex: 1; min-width: 190px; cursor: pointer; padding: 12px; border-radius: 8px; border: 1.5px solid ${isPrem ? '#ffd700' : 'rgba(255, 215, 0, 0.25)'}; background: ${isPrem ? 'rgba(255, 215, 0, 0.14)' : 'rgba(0,0,0,0.35)'};">
                             <div class="font-mono" style="font-size: 0.7rem; color: #ffd700; font-weight: bold;">🟨 PLAN PREMIUM GOLD</div>
                             <div style="font-size: 0.92rem; color: #ffd700; font-weight: bold; margin-top: 2px;">Q505/mes ($65 USD)</div>
-                            <div style="font-size: 0.7rem; color: var(--text-secondary); margin-top: 2px;">Todo Pro + Billetera de Oro XAUt</div>
+                            <div style="font-size: 0.7rem; color: var(--text-secondary); margin-top: 2px;">Todo Pro + Billetera XAUt</div>
                         </div>
                     </div>
-                    <button type="button" onclick="finishSignupAiWizard()" class="btn-commercial btn-commercial-purple" style="width: 100%; padding: 13px; font-weight: 800; font-size: 0.88rem; background: linear-gradient(135deg, var(--neon-emerald) 0%, var(--cyan) 100%); color: #000; border: none; border-radius: 8px; cursor: pointer;">
-                        🚀 CREAR MI PERFIL Y CONTINUAR AL PAGO
+
+                    <!-- Resumen exacto antes de transferencia -->
+                    <div class="payment-summary-box font-mono" style="padding: 12px 14px;">
+                        <div class="payment-summary-row" style="font-size: 0.76rem;">
+                            <span>Perfil / Plan:</span>
+                            <strong>${getRoleDisplayLabel(signupAiState.role)} • ${pricing.planLabel}</strong>
+                        </div>
+                        <div class="payment-summary-row" style="font-size: 0.76rem;">
+                            <span>Ciclo / Moneda:</span>
+                            <strong>${isAnnual ? 'Anual (12 meses)' : 'Mensual (1 mes)'} • ${activeCurrency}</strong>
+                        </div>
+                        <div class="payment-summary-row" style="font-size: 0.76rem;">
+                            <span>Subtotal / Descuento:</span>
+                            <strong style="color: ${isAnnual ? 'var(--green)' : '#fff'};">Q${formatNumber(pricing.subtotalGTQ.toFixed(2))} ${isAnnual ? `(-15% = -Q${formatNumber(pricing.discountGTQ.toFixed(2))})` : '(0%)'}</strong>
+                        </div>
+                        <div class="payment-summary-total" style="padding-top: 8px;">
+                            <span style="color: #fff; font-weight: 700; font-size: 0.82rem;">Total Exacto a Pagar:</span>
+                            <div style="text-align: right;">
+                                <div style="color: var(--cyan); font-weight: 800; font-size: 1rem;">Q${formatNumber(pricing.totalGTQ.toFixed(2))}</div>
+                                <div style="color: var(--neon-emerald); font-size: 0.72rem;">Equivalente: $${formatNumber(pricing.totalUSD.toFixed(2))} USD</div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <button type="button" onclick="finishSignupAiWizard()" class="btn-commercial btn-commercial-purple" style="width: 100%; padding: 13px; font-weight: 800; font-size: 0.86rem; background: linear-gradient(135deg, var(--neon-emerald) 0%, var(--cyan) 100%); color: #000; border: none; border-radius: 8px; cursor: pointer;">
+                        🚀 CREAR MI PERFIL Y CONTINUAR AL PAGO EN 3 PASOS
                     </button>
                 </div>
             `;
@@ -17361,11 +17988,22 @@ function answerSignupAiPass() {
 function selectSignupAiPlan(planKey) {
     signupAiState.plan = planKey;
     selectSignupPlanCard(planKey);
+    persistSignupSelection({ role: signupAiState.role, plan: planKey, billingPeriod: signupAiState.billingPeriod || signupBillingPeriod });
+    renderSignupAiControls();
+}
+
+function selectSignupAiBilling(cycle) {
+    const isAnnual = cycle === 'anual';
+    signupAiState.billingPeriod = isAnnual ? 'anual' : 'mensual';
+    toggleInitSignupBillingCycle(isAnnual);
+    persistSignupSelection({ role: signupAiState.role, plan: signupAiState.plan, billingPeriod: signupAiState.billingPeriod });
     renderSignupAiControls();
 }
 
 function finishSignupAiWizard() {
     setSignupRole(signupAiState.role);
+    const isAnnual = (signupAiState.billingPeriod || signupBillingPeriod) === 'anual';
+    toggleInitSignupBillingCycle(isAnnual);
     const nameInput = document.getElementById('com-signup-name');
     const emailInput = document.getElementById('com-signup-email');
     const phoneInput = document.getElementById('com-signup-phone');

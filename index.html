@@ -26,7 +26,7 @@
     <meta name="mobile-web-app-capable" content="yes">
     
     <!-- Estilos Personalizados -->
-    <link rel="stylesheet" href="styles.css?v=14.0">
+    <link rel="stylesheet" href="styles.css?v=14.1">
 </head>
 <body class="cyber-theme">
     <div class="app-container">
@@ -45,10 +45,11 @@
                 </div>
             </div>
             
-            <nav class="nav-menu">
+            <nav class="nav-menu" aria-label="Navegación principal">
+                <div class="nav-group-label">Explorar</div>
                 <button id="nav-btn-home" class="nav-item active" onclick="switchView('home')">
                     <i data-lucide="home"></i>
-                    <span>Inicio (Home)</span>
+                    <span>Inicio</span>
                 </button>
                 <button id="nav-btn-dashboard" class="nav-item" onclick="switchView('dashboard')">
                     <i data-lucide="brain"></i>
@@ -62,29 +63,25 @@
                     <i data-lucide="map-pin"></i>
                     <span>Radar de Calor</span>
                 </button>
+
+                <div class="nav-group-label">Inversión</div>
                 <button id="nav-btn-mortgage" class="nav-item" onclick="switchView('mortgage')">
                     <i data-lucide="calculator"></i>
                     <span>Simulador Hipotecario</span>
                 </button>
                 <button id="nav-btn-investor" class="nav-item" onclick="switchView('investor')">
                     <i data-lucide="trending-up"></i>
-                    <span>Terminal de Inversión</span>
+                    <span>Terminal Inversión</span>
                 </button>
                 <button id="nav-btn-portfolio" class="nav-item" onclick="switchView('portfolio')">
                     <i data-lucide="wallet"></i>
                     <span>Portafolio IA</span>
                 </button>
+
+                <div class="nav-group-label">Mi Cuenta</div>
                 <button id="nav-btn-subscriptions" class="nav-item" onclick="switchView('subscriptions')">
                     <i data-lucide="award"></i>
-                    <span>Planes de Suscripción</span>
-                </button>
-                <button id="nav-btn-disclaimer" class="nav-item" onclick="switchView('disclaimer')">
-                    <i data-lucide="scale"></i>
-                    <span>Disclaimer Legal</span>
-                </button>
-                <button id="nav-btn-tutorials" class="nav-item" onclick="switchView('tutorials')">
-                    <i data-lucide="clapperboard"></i>
-                    <span>Centro de Video Guías</span>
+                    <span>Planes y Precios</span>
                 </button>
                 <button id="nav-btn-commercial" class="nav-item" onclick="switchView('commercial')">
                     <i data-lucide="briefcase"></i>
@@ -92,7 +89,17 @@
                 </button>
                 <button id="nav-btn-admin" class="nav-item" onclick="switchView('admin')" style="display: none;">
                     <i data-lucide="shield-alert"></i>
-                    <span>Consola Global Admin</span>
+                    <span>Consola Admin</span>
+                </button>
+
+                <div class="nav-group-label">Ayuda</div>
+                <button id="nav-btn-tutorials" class="nav-item" onclick="switchView('tutorials')">
+                    <i data-lucide="clapperboard"></i>
+                    <span>Video Guías</span>
+                </button>
+                <button id="nav-btn-disclaimer" class="nav-item" onclick="switchView('disclaimer')">
+                    <i data-lucide="scale"></i>
+                    <span>Aviso Legal</span>
                 </button>
             </nav>
             
@@ -2246,27 +2253,37 @@
                                 <!-- SECTOR PREMIUM DE TARJETAS DE SELECCIÓN DE PLANES -->
                                 <!-- 1. Contenedor de planes de Agente / Inversionista -->
                                 <div id="agent-plans-container" class="input-group" style="display: flex; flex-direction: column; gap: 10px;">
-                                    <label style="font-size: 0.72rem; margin: 5px 0 2px 0;">Selecciona tu Plan de Membresía</label>
+                                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin: 5px 0 2px 0;">
+                                        <label style="font-size: 0.78rem; color: var(--text-primary); font-weight: 600;">Selecciona tu Plan y Ciclo de Facturación</label>
+                                        <div class="billing-cycle-toggle-wrapper" style="margin: 0; padding: 4px 10px; background: rgba(0,0,0,0.45); border: 1px solid rgba(0,240,255,0.22); border-radius: 20px;">
+                                            <span class="billing-cycle-label active" id="init-signup-billing-mensual-lbl" style="font-size: 0.72rem;">Mensual</span>
+                                            <label class="billing-cycle-switch" style="transform: scale(0.86);">
+                                                <input type="checkbox" id="init-signup-billing-cycle-checkbox" onchange="toggleInitSignupBillingCycle()">
+                                                <span class="billing-cycle-slider"></span>
+                                            </label>
+                                            <span class="billing-cycle-label" id="init-signup-billing-anual-lbl" style="font-size: 0.72rem;">Anual <span class="billing-cycle-badge">-15%</span></span>
+                                        </div>
+                                    </div>
                                     
                                     <div style="display: flex; gap: 12px; width: 100%; box-sizing: border-box; justify-content: center; flex-wrap: wrap;">
                                         <div id="plan-card-signup-pro" class="signup-plan-card active" onclick="selectSignupPlanCard('pro')" style="flex: 1; min-width: 220px;">
-                                            <span class="plan-card-badge" style="background: rgba(0, 240, 255, 0.15); color: var(--cyan); border: 1px solid rgba(0, 240, 255, 0.3);">PLAN PRO</span>
-                                            <span style="font-size: 0.85rem; font-weight: bold; margin-top: 4px; color: #fff;">Plan Pro</span>
-                                            <span style="font-size: 0.62rem; color: var(--text-muted); margin-top: 2px;">Motor IA + Catálogo (Sin Billetera XAUt)</span>
-                                            <span class="plan-card-price" style="font-size: 0.9rem; font-weight: bold; color: var(--cyan); margin-top: 6px; display: flex; flex-direction: column; gap: 2px;">
-                                                <span>Q235 / Mes</span>
-                                                <span style="font-size: 0.68rem; color: var(--neon-emerald); font-weight: bold;">$30 USD / Mes</span>
+                                            <span class="plan-card-badge" style="background: rgba(0, 240, 255, 0.15); color: var(--cyan); border: 1px solid rgba(0, 240, 255, 0.35);">PLAN PRO</span>
+                                            <span style="font-size: 0.88rem; font-weight: bold; margin-top: 4px; color: #fff;">Plan Pro</span>
+                                            <span style="font-size: 0.68rem; color: var(--text-secondary); margin-top: 2px;">Motor IA + Catálogo (Sin Billetera XAUt)</span>
+                                            <span class="plan-card-price" style="font-size: 0.92rem; font-weight: bold; color: var(--cyan); margin-top: 6px; display: flex; flex-direction: column; gap: 2px;">
+                                                <span id="signup-card-pro-price-gtq">Q235 / Mes</span>
+                                                <span id="signup-card-pro-price-usd" style="font-size: 0.72rem; color: var(--neon-emerald); font-weight: bold;">$30 USD / Mes</span>
                                             </span>
                                         </div>
 
-                                        <div id="plan-card-signup-premium" class="signup-plan-card" onclick="selectSignupPlanCard('premium')" style="flex: 1; min-width: 220px; border-color: rgba(255, 215, 0, 0.35);">
+                                        <div id="plan-card-signup-premium" class="signup-plan-card" onclick="selectSignupPlanCard('premium')" style="flex: 1; min-width: 220px; border-color: rgba(255, 215, 0, 0.4);">
                                             <div class="active-ribbon" style="font-size: 0.48rem; padding: 2px 8px; top: -6px; right: 8px; background: linear-gradient(135deg, #ffd700, #bf5af2); color: #000; font-weight: 800;">CON BILLETERA XAUT</div>
-                                            <span class="plan-card-badge" style="background: rgba(255, 215, 0, 0.15); color: #ffd700; border: 1px solid rgba(255, 215, 0, 0.4);">PLAN PREMIUM GOLD</span>
-                                            <span style="font-size: 0.85rem; font-weight: bold; margin-top: 4px; color: #fff;">Plan Premium</span>
-                                            <span style="font-size: 0.62rem; color: #ffd700; margin-top: 2px;">Todo Pro + Cartera de Oro XAUt & Beneficios Gold</span>
-                                            <span class="plan-card-price" style="font-size: 0.9rem; font-weight: bold; color: #ffd700; margin-top: 6px; display: flex; flex-direction: column; gap: 2px;">
-                                                <span>Q505 / Mes</span>
-                                                <span style="font-size: 0.68rem; color: var(--neon-emerald); font-weight: bold;">$65 USD / Mes</span>
+                                            <span class="plan-card-badge" style="background: rgba(255, 215, 0, 0.15); color: #ffd700; border: 1px solid rgba(255, 215, 0, 0.45);">PLAN PREMIUM GOLD</span>
+                                            <span style="font-size: 0.88rem; font-weight: bold; margin-top: 4px; color: #fff;">Plan Premium</span>
+                                            <span style="font-size: 0.68rem; color: #ffd700; margin-top: 2px;">Todo Pro + Cartera de Oro XAUt & Beneficios Gold</span>
+                                            <span class="plan-card-price" style="font-size: 0.92rem; font-weight: bold; color: #ffd700; margin-top: 6px; display: flex; flex-direction: column; gap: 2px;">
+                                                <span id="signup-card-premium-price-gtq">Q505 / Mes</span>
+                                                <span id="signup-card-premium-price-usd" style="font-size: 0.72rem; color: var(--neon-emerald); font-weight: bold;">$65 USD / Mes</span>
                                             </span>
                                         </div>
                                     </div>
@@ -2285,6 +2302,40 @@
                                         🤝 <strong style="color: var(--neon-emerald);">Acuerdo de Corretaje ValorGT (Solo al concretar negocio):</strong><br>
                                         • <strong style="color: #fff;">En Venta:</strong> Comisión del <strong style="color: var(--neon-emerald);">5%</strong> sobre el valor final de venta.<br>
                                         • <strong style="color: #fff;">En Alquiler:</strong> Comisión equivalente a <strong style="color: var(--neon-emerald);">1 mes de alquiler</strong> por contrato anual.
+                                    </div>
+                                </div>
+
+                                <!-- RESUMEN EXACTO ANTES DE TRANSFERIR (CONSERVA PERFIL, PLAN, CICLO Y MONEDA) -->
+                                <div id="signup-exact-summary-box" class="payment-summary-box font-mono" style="margin-top: 4px;">
+                                    <div style="font-size: 0.72rem; color: var(--cyan); font-weight: 700; letter-spacing: 0.8px; text-transform: uppercase;">
+                                        Resumen Exacto de tu Selección
+                                    </div>
+                                    <div class="payment-summary-row">
+                                        <span>Perfil seleccionado:</span>
+                                        <strong id="signup-summary-role">Agente Inmobiliario</strong>
+                                    </div>
+                                    <div class="payment-summary-row">
+                                        <span>Plan y Ciclo:</span>
+                                        <strong id="signup-summary-plan-cycle">Plan Pro • Mensual (1 mes)</strong>
+                                    </div>
+                                    <div class="payment-summary-row">
+                                        <span>Moneda de cobro:</span>
+                                        <strong id="signup-summary-currency">Quetzales (GTQ) / Ref. USD</strong>
+                                    </div>
+                                    <div class="payment-summary-row" id="signup-summary-subtotal-row">
+                                        <span>Subtotal regular:</span>
+                                        <span id="signup-summary-subtotal" style="color: var(--text-primary);">Q235.00 ($30.00 USD)</span>
+                                    </div>
+                                    <div class="payment-summary-row" id="signup-summary-discount-row">
+                                        <span>Descuento anual:</span>
+                                        <strong id="signup-summary-discount" style="color: var(--green);">0% (Q0.00)</strong>
+                                    </div>
+                                    <div class="payment-summary-total">
+                                        <span style="color: #fff; font-weight: 700; font-size: 0.88rem;">Total Exacto a Pagar:</span>
+                                        <div style="text-align: right;">
+                                            <div id="signup-summary-total-gtq" style="color: var(--cyan); font-size: 1.05rem; font-weight: 800;">Q235.00</div>
+                                            <div id="signup-summary-total-usd" style="color: var(--neon-emerald); font-size: 0.74rem; font-weight: 700;">Equivalente: $30.00 USD</div>
+                                        </div>
                                     </div>
                                 </div>
 
@@ -3556,8 +3607,54 @@
                                 <h2>Suscripciones Corporativas ValorGT AI</h2>
                             </div>
                             <div class="commercial-section-body">
-                                <p class="saas-desc font-mono" style="font-size: 0.7rem; color: var(--text-muted); margin-bottom: 15px;">Escala la operativa de tu inmobiliaria con acceso ilimitado a nuestro motor predictivo, modelos de valoración FHA e inyección directa en portadas premium.</p>
+                                <p class="saas-desc font-mono" style="font-size: 0.78rem; color: var(--text-secondary); margin-bottom: 16px;">Consulta el estado de tu membresía, tu vigencia activa, tus comprobantes enviados y gestiona renovaciones o mejoras de plan.</p>
                                 
+                                <!-- PANEL DE ESTADO DE MEMBRESÍA, VIGENCIA Y CONFIRMACIÓN DE PAGO -->
+                                <div id="b2b-membership-status-card" class="membership-status-card">
+                                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
+                                        <div>
+                                            <div class="font-mono" style="font-size: 0.7rem; color: var(--cyan); letter-spacing: 1px; text-transform: uppercase;">Estado de Mi Membresía y Pagos</div>
+                                            <h3 id="b2b-status-plan-heading" class="font-heading" style="font-size: 1.25rem; color: #fff; margin: 4px 0 0 0;">Sincronizando membresía...</h3>
+                                        </div>
+                                        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                                            <span id="b2b-status-badge" class="status-pill status-pill-neutral">Verificando...</span>
+                                            <button type="button" onclick="refreshUserMembershipStatus(true)" class="btn-commercial btn-commercial-cyan" style="padding: 6px 12px; font-size: 0.74rem; display: inline-flex; align-items: center; gap: 6px;">
+                                                <i data-lucide="refresh-cw" style="width: 13px; height: 13px;"></i> Actualizar Estado
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    <div class="membership-metrics-grid">
+                                        <div class="membership-metric-tile">
+                                            <div class="membership-metric-label">Perfil y Plan</div>
+                                            <div class="membership-metric-value" id="b2b-metric-plan">--</div>
+                                        </div>
+                                        <div class="membership-metric-tile">
+                                            <div class="membership-metric-label">Ciclo de Facturación</div>
+                                            <div class="membership-metric-value" id="b2b-metric-cycle">--</div>
+                                        </div>
+                                        <div class="membership-metric-tile">
+                                            <div class="membership-metric-label">Vigencia / Vencimiento</div>
+                                            <div class="membership-metric-value" id="b2b-metric-validity">--</div>
+                                        </div>
+                                        <div class="membership-metric-tile">
+                                            <div class="membership-metric-label">Confirmación de Activación</div>
+                                            <div class="membership-metric-value" id="b2b-metric-confirmation">--</div>
+                                        </div>
+                                    </div>
+
+                                    <!-- Historial de Pagos del Usuario -->
+                                    <div style="margin-top: 18px; border-top: 1px solid rgba(255,255,255,0.1); padding-top: 14px;">
+                                        <div class="font-mono" style="font-size: 0.72rem; color: var(--text-secondary); font-weight: 700; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center;">
+                                            <span>HISTORIAL DE PAGOS Y COMPROBANTES</span>
+                                            <span id="b2b-payment-history-count" style="color: var(--cyan);">0 registros</span>
+                                        </div>
+                                        <div id="b2b-payment-history-list" style="display: flex; flex-direction: column; gap: 8px; font-size: 0.8rem; color: var(--text-secondary);">
+                                            <div style="color: var(--text-muted); font-size: 0.78rem;">Aún no registras solicitudes de pago.</div>
+                                        </div>
+                                    </div>
+                                </div>
+
                                 <!-- Banner Dinámico de Suscripción Pendiente de Verificación Bancaria -->
                                 <div id="b2b-subscription-pending-banner" style="display: none; margin-bottom: 20px;"></div>
 
@@ -3920,183 +4017,279 @@
 
                 </section>
 
-                <!-- MODAL DE PAGO POR TRANSFERENCIA BANCARIA B2B -->
+                <!-- MODAL DE PAGO POR TRANSFERENCIA BANCARIA B2B (FLUJO GUIADO EN 3 PASOS) -->
                 <div id="commercial-payment-modal" class="payment-modal-overlay">
-                    <div class="payment-modal-card glassmorphism">
+                    <div class="payment-modal-card glassmorphism" style="max-height: 92vh; overflow-y: auto;">
                         <div class="modal-card-glow"></div>
-                        <button class="modal-close-btn" onclick="closePaymentModal()">&times;</button>
+                        <button class="modal-close-btn" onclick="closePaymentModal()" aria-label="Cerrar pasarela">&times;</button>
                         
-                        <div class="modal-header-payment" style="text-align: center; margin-bottom: 12px;">
-                            <i data-lucide="shield-check" class="text-cyan" style="width: 32px; height: 32px; filter: drop-shadow(0 0 5px rgba(0,240,255,0.5));"></i>
-                            <h3 class="font-mono" style="margin-top: 8px; font-size: 1.15rem;">Pasarela de Pago Segura</h3>
-                            <p class="font-mono text-muted" style="font-size: 0.75rem; margin-top: 4px; text-transform: uppercase;">Acreditación vía Transferencia Bancaria Directa</p>
+                        <div class="modal-header-payment" style="text-align: center; margin-bottom: 14px;">
+                            <i data-lucide="shield-check" class="text-cyan" style="width: 30px; height: 30px; filter: drop-shadow(0 0 5px rgba(0,240,255,0.5));"></i>
+                            <h3 class="font-mono" style="margin-top: 6px; font-size: 1.15rem; color: #fff;">Activación de Membresía ValorGT</h3>
+                            <p class="font-mono" style="font-size: 0.74rem; margin-top: 4px; color: var(--text-secondary);">Transferencia Bancaria Oficial • Validación Administrativa</p>
                         </div>
 
-                        <!-- VISTA 1: FORMULARIO DE TRANSFERENCIA -->
+                        <!-- VISTA 1: FORMULARIO GUIADO EN 3 PASOS -->
                         <div id="payment-view-form">
+                            <!-- INDICADOR VISUAL DE 3 PASOS -->
+                            <div class="payment-stepper" role="tablist" aria-label="Pasos de pago">
+                                <div id="payment-stepper-1" class="payment-step-pill active" onclick="goToPaymentStep(1)" style="cursor: pointer;">
+                                    <span class="step-num">1</span>
+                                    <span>Plan y Monto</span>
+                                </div>
+                                <div id="payment-stepper-2" class="payment-step-pill" onclick="goToPaymentStep(2)" style="cursor: pointer;">
+                                    <span class="step-num">2</span>
+                                    <span>Transferencia</span>
+                                </div>
+                                <div id="payment-stepper-3" class="payment-step-pill" onclick="goToPaymentStep(3)" style="cursor: pointer;">
+                                    <span class="step-num">3</span>
+                                    <span>Comprobante</span>
+                                </div>
+                            </div>
+
                             <form id="saas-card-form" class="commercial-form font-mono" onsubmit="processB2bTransferPayment(event)">
-                                 <div class="input-group" style="margin-top: 16px; display: flex; flex-direction: column; gap: 6px;">
-                                     <label for="payment-duration-select" style="font-size: 0.85rem; margin-bottom: 4px; display: block; color: var(--text-secondary);">Duración del Plan / Ciclo de Facturación</label>
-                                     <select id="payment-duration-select" onchange="updateDynamicB2bPaymentTotals()" style="padding: 10px; background: rgba(0,0,0,0.4); border: 1px solid rgba(0, 240, 255, 0.2); border-radius: 6px; font-size: 0.9rem; color: #fff; width: 100%; outline: none; font-family: var(--font-mono); cursor: pointer;">
-                                         <option value="1" selected>Pago Mensual (Precio Regular)</option>
-                                         <option value="12">Pago Anual (Ahorra 15% de Descuento)</option>
-                                     </select>
-                                 </div>
-
-                                <!-- Datos de la Cuenta Bancaria (Holográfico y Neón) -->
-                                <div class="bank-details-card font-mono" style="margin-top: 12px; padding: 14px 16px; border: 1px dashed var(--cyan); border-radius: 8px; background: rgba(0,240,255,0.03); text-align: left; position: relative; box-shadow: inset 0 0 10px rgba(0,240,255,0.05);">
-                                    <div style="font-size: 0.75rem; color: var(--cyan); letter-spacing: 1px; font-weight: bold; margin-bottom: 8px; text-transform: uppercase; display: flex; align-items: center; gap: 4px;">
-                                        <i data-lucide="landmark" style="width: 13px; height: 13px;"></i> Datos Oficiales de Transferencia Bancaria
-                                    </div>
-                                    <div class="bank-row" style="display: flex; justify-content: space-between; margin-bottom: 5px; font-size: 0.85rem;">
-                                        <span style="color: var(--text-muted);">Banco:</span>
-                                        <strong style="color: #fff;">Banco Industrial (BI)</strong>
-                                    </div>
-                                    <div class="bank-row" style="display: flex; justify-content: space-between; margin-bottom: 5px; font-size: 0.85rem;">
-                                        <span style="color: var(--text-muted);">Tipo de Cuenta:</span>
-                                        <strong style="color: #fff;">Monetaria Quetzales</strong>
-                                    </div>
-                                    <div class="bank-row" style="display: flex; justify-content: space-between; margin-bottom: 5px; font-size: 0.85rem;">
-                                        <span style="color: var(--text-muted);">Número de Cuenta:</span>
-                                        <strong style="color: var(--cyan); text-shadow: 0 0 5px rgba(0,240,255,0.3);">2700030709</strong>
-                                    </div>
-                                    <div class="bank-row" style="display: flex; justify-content: space-between; margin-bottom: 8px; font-size: 0.85rem;">
-                                        <span style="color: var(--text-muted);">Nombre de la Cuenta:</span>
-                                        <strong style="color: #fff;">ValorGT</strong>
-                                    </div>
-                                    
-                                    <!-- Contacto Directo WhatsApp -->
-                                    <div style="border-top: 1px solid rgba(255,255,255,0.08); padding-top: 8px; margin-top: 6px; text-align: center;">
-                                        <a href="https://wa.me/50247996413?text=Hola%20ValorGT%2C%20tengo%20una%20duda%20o%20necesito%20soporte%20sobre%20la%20transferencia%20para%20la%20suscripci%C3%B3n..." target="_blank" style="font-size: 0.75rem; color: #25D366; text-decoration: none; display: inline-flex; align-items: center; gap: 5px; font-weight: bold; transition: opacity 0.2s;" onmouseover="this.style.opacity='0.8'" onmouseout="this.style.opacity='1'">
-                                            <i data-lucide="message-square" style="width: 12px; height: 12px;"></i> ¿Dudas o soporte? WhatsApp: +502 4041-6471
-                                        </a>
-                                    </div>
-                                </div>
-
-                                <!-- Carga del Comprobante -->
-                                <div class="input-group" style="margin-top: 12px;">
-                                    <label style="margin-bottom: 6px; display: block; font-size: 0.85rem; color: #fff;">Cargar Foto del Comprobante de Transferencia</label>
-                                    <div class="receipt-upload-box" id="receipt-upload-wrapper" style="border: 1px dashed rgba(255, 255, 255, 0.15); border-radius: 6px; background: rgba(0,0,0,0.3); padding: 12px 20px; text-align: center; cursor: pointer; transition: all 0.3s;" onclick="document.getElementById('payment-receipt-file').click()">
-                                        <i data-lucide="upload-cloud" id="receipt-upload-icon" style="width: 28px; height: 28px; color: var(--text-muted); margin-bottom: 6px; transition: all 0.3s;"></i>
-                                        <p id="receipt-upload-text" style="font-size: 0.75rem; color: var(--text-muted); margin: 0; line-height: 1.35;">Haz clic para seleccionar el comprobante desde tu dispositivo</p>
-                                        <input type="file" id="payment-receipt-file" accept="image/*" style="display: none;" onchange="handleReceiptFileChange(event)">
-                                    </div>
-                                </div>
                                 
-                                <!-- Campo de Código Promocional para Transferencias -->
-                                <div class="input-group" style="display: flex; flex-direction: column; gap: 4px; margin-top: 12px; margin-bottom: 12px;">
-                                    <label for="b2b-promo-code" style="font-size: 0.8rem; display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-                                        <span style="color: var(--text-secondary);">Código de Activación (Promo)</span>
-                                        <span id="b2b-promo-status" style="font-weight: bold; font-family: var(--font-mono); font-size: 0.8rem;"></span>
-                                    </label>
-                                    <div style="display: flex; gap: 8px;">
-                                        <input type="text" id="b2b-promo-code" placeholder="Ej. VGT-XXXX" style="padding: 10px; font-size: 0.9rem; flex: 2; text-transform: uppercase; font-family: var(--font-mono); background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.1); color: #fff; border-radius: 4px; outline: none;">
-                                        <button type="button" class="btn btn-outline" onclick="applyB2bTransferPromoCode()" style="flex: 1; padding: 0 12px; font-size: 0.8rem; font-weight: bold; border: 1px solid rgba(0, 240, 255, 0.3); background: rgba(0, 240, 255, 0.05); color: var(--cyan); height: 40px; border-radius: 4px; cursor: pointer; transition: all 0.3s;" onmouseover="this.style.background='rgba(0, 240, 255, 0.15)'" onmouseout="this.style.background='rgba(0, 240, 255, 0.05)'">APLICAR</button>
+                                <!-- PASO 1: REVISAR PLAN, CICLO, MONEDA Y TOTAL EXACTO -->
+                                <div id="payment-step-1" class="payment-step-panel">
+                                    <div class="input-group" style="display: flex; flex-direction: column; gap: 6px;">
+                                        <label for="payment-duration-select" style="font-size: 0.82rem; color: var(--text-primary); font-weight: 600;">Ciclo de Facturación</label>
+                                        <select id="payment-duration-select" onchange="updateDynamicB2bPaymentTotals()" style="padding: 11px 12px; background: rgba(0,0,0,0.5); border: 1px solid rgba(0, 240, 255, 0.35); border-radius: 8px; font-size: 0.88rem; color: #fff; width: 100%; outline: none; font-family: var(--font-mono); cursor: pointer;">
+                                            <option value="1" selected>Mensual — 1 Mes (Precio Oficial Regular)</option>
+                                            <option value="12">Anual — 12 Meses (Ahorra 15% de Descuento)</option>
+                                        </select>
                                     </div>
+
+                                    <!-- Campo de Código Promocional -->
+                                    <div class="input-group" style="display: flex; flex-direction: column; gap: 4px;">
+                                        <label for="b2b-promo-code" style="font-size: 0.78rem; display: flex; justify-content: space-between; align-items: center;">
+                                            <span style="color: var(--text-secondary);">Código Promocional (Opcional)</span>
+                                            <span id="b2b-promo-status" style="font-weight: bold; font-size: 0.76rem;"></span>
+                                        </label>
+                                        <div style="display: flex; gap: 8px;">
+                                            <input type="text" id="b2b-promo-code" placeholder="Ej. VGT-XXXX" style="padding: 10px; font-size: 0.86rem; flex: 2; text-transform: uppercase; font-family: var(--font-mono); background: rgba(0,0,0,0.4); border: 1px solid rgba(255,255,255,0.18); color: #fff; border-radius: 6px; outline: none;">
+                                            <button type="button" class="btn btn-outline" onclick="applyB2bTransferPromoCode()" style="flex: 1; padding: 0 12px; font-size: 0.78rem; font-weight: bold; border: 1px solid rgba(0, 240, 255, 0.4); background: rgba(0, 240, 255, 0.1); color: var(--cyan); height: 40px; border-radius: 6px; cursor: pointer;">APLICAR</button>
+                                        </div>
+                                    </div>
+
+                                    <!-- DESGLOSE EXACTO ANTES DE TRANSFERIR -->
+                                    <div class="payment-summary-box">
+                                        <div class="payment-summary-row">
+                                            <span>Perfil:</span>
+                                            <strong id="payment-profile-label">Agente Inmobiliario</strong>
+                                        </div>
+                                        <div class="payment-summary-row">
+                                            <span>Plan seleccionado:</span>
+                                            <strong id="payment-concept-label" style="color: var(--cyan);">Suscripción Plan Pro</strong>
+                                        </div>
+                                        <div class="payment-summary-row">
+                                            <span>Duración / Ciclo:</span>
+                                            <strong id="payment-duration-label">1 Mes (Mensual)</strong>
+                                        </div>
+                                        <div class="payment-summary-row">
+                                            <span>Moneda de transferencia:</span>
+                                            <strong id="payment-currency-label">Quetzales (GTQ) • Ref. USD</strong>
+                                        </div>
+                                        <div class="payment-summary-row">
+                                            <span>Subtotal regular:</span>
+                                            <strong id="payment-subtotal-label">Q235.00 ($30.00 USD)</strong>
+                                        </div>
+                                        <div class="payment-summary-row">
+                                            <span>Descuento aplicado:</span>
+                                            <strong id="payment-discount-label" style="color: var(--green);">0% (Q0.00)</strong>
+                                        </div>
+                                        <div class="payment-summary-total">
+                                            <span style="color: #fff; font-weight: 700; font-size: 0.92rem;">Total Exacto a Transferir:</span>
+                                            <div style="text-align: right;">
+                                                <div id="payment-total-label" class="text-cyan" style="font-size: 1.2rem; font-weight: 800; text-shadow: 0 0 8px rgba(0,240,255,0.35);">Q235.00</div>
+                                                <div id="payment-total-usd-label" style="font-size: 0.76rem; color: var(--neon-emerald); font-weight: 700;">Equivalente: $30.00 USD</div>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    <button type="button" class="btn-commercial btn-commercial-cyan" onclick="goToPaymentStep(2)" style="width: 100%; font-weight: bold; padding: 13px; font-size: 0.9rem; display: flex; align-items: center; justify-content: center; gap: 8px;">
+                                        <span>CONTINUAR A TRANSFERENCIA</span>
+                                        <i data-lucide="arrow-right" style="width: 16px; height: 16px;"></i>
+                                    </button>
                                 </div>
-                                
-                                <div class="payment-summary font-mono" style="margin-top: 12px; padding: 10px 14px; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.05); border-radius: 6px;">
-                                    <div class="summary-line" style="display: flex; justify-content: space-between; margin-bottom: 5px; font-size: 0.8rem; color: var(--text-muted);">
-                                        <span>Concepto:</span>
-                                        <span id="payment-concept-label" class="text-purple" style="font-weight: bold;">Suscripción Plan Pro</span>
+
+                                <!-- PASO 2: REALIZAR TRANSFERENCIA BANCARIA -->
+                                <div id="payment-step-2" class="payment-step-panel hidden">
+                                    <div style="background: rgba(0, 240, 255, 0.1); border: 1px solid rgba(0, 240, 255, 0.4); border-radius: 10px; padding: 12px 14px; display: flex; justify-content: space-between; align-items: center; gap: 10px;">
+                                        <div>
+                                            <div style="font-size: 0.68rem; color: var(--text-secondary); text-transform: uppercase;">Monto exacto a depositar / transferir</div>
+                                            <div id="payment-step2-plan-brief" style="font-size: 0.78rem; color: #fff; margin-top: 2px;">Plan Pro • 1 Mes</div>
+                                        </div>
+                                        <div style="text-align: right;">
+                                            <div id="payment-step2-exact-gtq" style="font-size: 1.2rem; font-weight: 800; color: var(--cyan);">Q235.00</div>
+                                            <div id="payment-step2-exact-usd" style="font-size: 0.72rem; color: var(--neon-emerald);">$30.00 USD</div>
+                                        </div>
                                     </div>
-                                    <div class="summary-line" style="display: flex; justify-content: space-between; margin-bottom: 5px; font-size: 0.8rem; color: var(--text-muted);">
-                                        <span>Duración seleccionada:</span>
-                                        <span id="payment-duration-label" style="color: #fff;">1 Mes</span>
+
+                                    <!-- Datos Oficiales de Cuenta Bancaria -->
+                                    <div class="bank-details-card font-mono" style="padding: 16px; border: 1.5px dashed var(--cyan); border-radius: 10px; background: rgba(0,240,255,0.04); text-align: left; position: relative;">
+                                        <div style="font-size: 0.76rem; color: var(--cyan); letter-spacing: 0.8px; font-weight: bold; margin-bottom: 10px; text-transform: uppercase; display: flex; align-items: center; gap: 6px;">
+                                            <i data-lucide="landmark" style="width: 15px; height: 15px;"></i> Cuenta Bancaria Oficial ValorGT
+                                        </div>
+                                        <div class="bank-row" style="display: flex; justify-content: space-between; margin-bottom: 7px; font-size: 0.86rem;">
+                                            <span style="color: var(--text-secondary);">Banco:</span>
+                                            <strong style="color: #fff;">Banco Industrial (BI)</strong>
+                                        </div>
+                                        <div class="bank-row" style="display: flex; justify-content: space-between; margin-bottom: 7px; font-size: 0.86rem;">
+                                            <span style="color: var(--text-secondary);">Tipo de Cuenta:</span>
+                                            <strong style="color: #fff;">Monetaria Quetzales</strong>
+                                        </div>
+                                        <div class="bank-row" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 7px; font-size: 0.88rem; gap: 8px;">
+                                            <span style="color: var(--text-secondary);">Número de Cuenta:</span>
+                                            <div style="display: flex; align-items: center; gap: 8px;">
+                                                <strong id="official-bank-account-num" style="color: var(--cyan); font-size: 1rem; letter-spacing: 0.5px;">2700030709</strong>
+                                                <button type="button" id="btn-copy-bank-account" onclick="copyOfficialBankAccount()" style="background: rgba(0,240,255,0.16); border: 1px solid rgba(0,240,255,0.45); color: #fff; border-radius: 5px; padding: 4px 8px; font-size: 0.68rem; font-weight: 700; cursor: pointer;">COPIAR</button>
+                                            </div>
+                                        </div>
+                                        <div class="bank-row" style="display: flex; justify-content: space-between; margin-bottom: 10px; font-size: 0.86rem;">
+                                            <span style="color: var(--text-secondary);">Beneficiario:</span>
+                                            <strong style="color: #fff;">ValorGT</strong>
+                                        </div>
+                                        
+                                        <div style="border-top: 1px solid rgba(255,255,255,0.12); padding-top: 10px; margin-top: 6px; text-align: center;">
+                                            <a href="https://wa.me/50247996413?text=Hola%20ValorGT%2C%20tengo%20una%20duda%20sobre%20la%20transferencia%20para%20mi%20suscripci%C3%B3n..." target="_blank" style="font-size: 0.76rem; color: #25D366; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; font-weight: bold;">
+                                                <i data-lucide="message-square" style="width: 13px; height: 13px;"></i> ¿Necesitas ayuda? Soporte WhatsApp: +502 4041-6471
+                                            </a>
+                                        </div>
                                     </div>
-                                    <div class="summary-line" style="display: flex; justify-content: space-between; margin-bottom: 5px; font-size: 0.8rem; color: var(--text-muted);">
-                                        <span>Descuento aplicado:</span>
-                                        <span id="payment-discount-label" style="color: var(--neon-emerald); font-weight: bold;">0%</span>
-                                    </div>
-                                    <div class="summary-line font-bold" style="display: flex; justify-content: space-between; font-size: 0.95rem; border-top: 1px solid rgba(255,255,255,0.1); padding-top: 6px; margin-top: 6px;">
-                                        <span>Total a Transferir:</span>
-                                        <span id="payment-total-label" class="text-cyan" style="text-shadow: 0 0 8px rgba(0,240,255,0.3);">Q235.00</span>
-                                    </div>
-                                    <div class="summary-line" style="display: flex; justify-content: space-between; margin-top: 5px; font-size: 0.75rem; color: var(--text-muted);">
-                                        <span>Equivalente en dólares:</span>
-                                        <span id="payment-total-usd-label">$30.00 USD</span>
+
+                                    <p style="font-size: 0.76rem; color: var(--text-secondary); line-height: 1.45; margin: 0;">
+                                        Realiza la transferencia desde tu banca en línea o depósito en agencia por el monto exacto y guarda la captura o boleta para cargarla en el paso 3.
+                                    </p>
+
+                                    <div style="display: flex; gap: 10px; margin-top: 4px;">
+                                        <button type="button" onclick="goToPaymentStep(1)" style="flex: 1; padding: 12px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.2); background: rgba(255,255,255,0.05); color: #fff; font-family: var(--font-mono); font-size: 0.8rem; font-weight: 700; cursor: pointer;">
+                                            ← REVISAR PLAN
+                                        </button>
+                                        <button type="button" class="btn-commercial btn-commercial-cyan" onclick="goToPaymentStep(3)" style="flex: 2; padding: 12px; font-weight: bold; font-size: 0.85rem; display: flex; align-items: center; justify-content: center; gap: 6px;">
+                                            <span>YA TRANSFERÍ • SUBIR COMPROBANTE</span>
+                                            <i data-lucide="arrow-right" style="width: 15px; height: 15px;"></i>
+                                        </button>
                                     </div>
                                 </div>
 
-                                <!-- Aceptación Obligatoria de Términos y Condiciones -->
-                                <div class="input-group font-sans" style="margin-top: 12px; display: flex; align-items: flex-start; gap: 8px; text-align: left;">
-                                    <label class="checkbox-container" style="margin: 0; display: flex; align-items: flex-start; gap: 8px; cursor: pointer; user-select: none; width: 100%;">
-                                        <input type="checkbox" id="payment-accept-disclaimer" required style="margin-top: 3px;">
-                                        <span class="checkmark border-white" style="border-color: rgba(0, 240, 255, 0.4); flex-shrink: 0; margin-top: 2px;"></span>
-                                        <span class="label-text" style="font-size: 0.75rem; color: var(--text-secondary); line-height: 1.4; display: inline-block; vertical-align: middle;">
-                                            He leído, comprendido y acepto íntegramente el <a href="#" onclick="closePaymentModal(); switchCommercialTab('disclaimer'); return false;" style="color: var(--cyan); text-decoration: underline; font-weight: bold;">Disclaimer Legal y Metodológico</a> de ValorGT®.
-                                        </span>
-                                    </label>
-                                </div>
+                                <!-- PASO 3: SUBIR COMPROBANTE Y CONFIRMAR ENVÍO -->
+                                <div id="payment-step-3" class="payment-step-panel hidden">
+                                    <div id="payment-step3-summary-pill" style="background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.14); border-radius: 8px; padding: 10px 12px; display: flex; justify-content: space-between; align-items: center; font-size: 0.78rem; color: var(--text-secondary);">
+                                        <span id="payment-step3-plan-label">Plan Pro • Mensual</span>
+                                        <strong id="payment-step3-total-label" style="color: var(--cyan);">Q235.00 ($30.00 USD)</strong>
+                                    </div>
 
-                                <button type="submit" class="btn-commercial btn-commercial-cyan" style="width: 100%; margin-top: 14px; font-weight: bold; padding: 12px; font-size: 0.9rem;">
-                                    <i data-lucide="shield-check"></i> ENVIAR COMPROBANTE DE COMPRA
-                                </button>
+                                    <!-- Carga del Comprobante -->
+                                    <div class="input-group">
+                                        <label style="margin-bottom: 6px; display: block; font-size: 0.82rem; color: #fff; font-weight: 600;">Comprobante de Transferencia (Imagen o PDF)</label>
+                                        <div class="receipt-upload-box" id="receipt-upload-wrapper" style="border: 1.5px dashed rgba(0, 240, 255, 0.35); border-radius: 8px; background: rgba(0,0,0,0.4); padding: 16px 20px; text-align: center; cursor: pointer; transition: all 0.25s;" onclick="document.getElementById('payment-receipt-file').click()">
+                                            <i data-lucide="upload-cloud" id="receipt-upload-icon" style="width: 30px; height: 30px; color: var(--cyan); margin-bottom: 6px;"></i>
+                                            <p id="receipt-upload-text" style="font-size: 0.78rem; color: var(--text-secondary); margin: 0; line-height: 1.4;">Haz clic aquí para adjuntar la captura o PDF del comprobante (máx. 8 MB)</p>
+                                            <img id="receipt-preview-thumb" alt="Vista previa del comprobante" style="display: none; max-height: 120px; max-width: 100%; border-radius: 6px; margin: 10px auto 0; border: 1px solid rgba(0,255,102,0.4);" />
+                                            <input type="file" id="payment-receipt-file" accept="image/*,application/pdf" style="display: none;" onchange="handleReceiptFileChange(event)">
+                                        </div>
+                                    </div>
+
+                                    <!-- Número de Boleta / Referencia (Opcional) -->
+                                    <div class="input-group" style="display: flex; flex-direction: column; gap: 5px;">
+                                        <label for="payment-bank-reference" style="font-size: 0.78rem; color: var(--text-secondary);">Número de Autorización o Boleta (Opcional)</label>
+                                        <input type="text" id="payment-bank-reference" placeholder="Ej. BI-9482710" maxlength="64" style="padding: 10px 12px; font-size: 0.85rem; background: rgba(0,0,0,0.4); border: 1px solid rgba(255,255,255,0.18); color: #fff; border-radius: 6px; outline: none; font-family: var(--font-mono);">
+                                    </div>
+
+                                    <!-- Aceptación Obligatoria de Términos y Condiciones -->
+                                    <div class="input-group font-sans" style="display: flex; align-items: flex-start; gap: 8px; text-align: left;">
+                                        <label class="checkbox-container" style="margin: 0; display: flex; align-items: flex-start; gap: 8px; cursor: pointer; user-select: none; width: 100%;">
+                                            <input type="checkbox" id="payment-accept-disclaimer" required style="margin-top: 3px;">
+                                            <span class="checkmark border-white" style="border-color: rgba(0, 240, 255, 0.5); flex-shrink: 0; margin-top: 2px;"></span>
+                                            <span class="label-text" style="font-size: 0.78rem; color: var(--text-secondary); line-height: 1.45; display: inline-block; vertical-align: middle;">
+                                                Confirmo que el comprobante corresponde a mi pago y acepto el <a href="#" onclick="closePaymentModal(); switchCommercialTab('disclaimer'); return false;" style="color: var(--cyan); text-decoration: underline; font-weight: bold;">Disclaimer Legal y Metodológico</a> de ValorGT®. Entiendo que mi membresía se activará únicamente tras validación administrativa.
+                                            </span>
+                                        </label>
+                                    </div>
+
+                                    <div style="display: flex; gap: 10px; margin-top: 4px;">
+                                        <button type="button" onclick="goToPaymentStep(2)" style="flex: 1; padding: 12px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.2); background: rgba(255,255,255,0.05); color: #fff; font-family: var(--font-mono); font-size: 0.78rem; font-weight: 700; cursor: pointer;">
+                                            ← CUENTA BI
+                                        </button>
+                                        <button type="submit" id="btn-submit-payment-receipt" class="btn-commercial btn-commercial-cyan" style="flex: 2; font-weight: bold; padding: 12px; font-size: 0.86rem; display: flex; align-items: center; justify-content: center; gap: 7px;">
+                                            <i data-lucide="shield-check" style="width: 16px; height: 16px;"></i>
+                                            <span>ENVIAR COMPROBANTE</span>
+                                        </button>
+                                    </div>
+                                </div>
                             </form>
                         </div>
 
-                        <!-- VISTA 2: PROCESANDO DE SEGURIDAD -->
+                        <!-- VISTA 2: PROCESANDO Y GUARDANDO EN SERVIDOR SUPABASE -->
                         <div id="payment-view-loading" class="payment-state-view hidden">
                             <div class="processing-spinner-wrap">
                                 <div class="neon-spinner"></div>
                                 <div class="spinner-core"></div>
                             </div>
-                            <h4 class="font-mono" style="margin-top: 20px; font-size: 1rem; text-align: center;">REGISTRANDO SOLICITUD DE TRANSFERENCIA...</h4>
-                            <div class="progress-log font-mono" id="payment-status-logs" style="margin-top: 15px; font-size: 0.75rem; border: 1px solid rgba(255,255,255,0.1); padding: 10px; border-radius: 6px; background: rgba(0,0,0,0.4); text-align: left; max-height: 100px; overflow-y: auto;">
-                                <p class="text-muted">> Leyendo archivo binario del comprobante...</p>
-                                <p class="text-muted">> Conectando al Ledger Descentralizado Supabase...</p>
+                            <h4 class="font-mono" style="margin-top: 20px; font-size: 0.98rem; text-align: center; color: #fff;">GUARDANDO COMPROBANTE EN SERVIDOR...</h4>
+                            <div class="progress-log font-mono" id="payment-status-logs" style="margin-top: 15px; font-size: 0.76rem; border: 1px solid rgba(255,255,255,0.14); padding: 12px; border-radius: 8px; background: rgba(0,0,0,0.45); text-align: left; max-height: 120px; overflow-y: auto; color: var(--text-secondary);">
+                                <p>> Verificando archivo del comprobante...</p>
                             </div>
                         </div>
 
-                        <!-- VISTA 3: PENDIENTE DE VERIFICACIÓN -->
+                        <!-- VISTA 3: ERROR DE SERVIDOR CON REINTENTO SEGURO SIN DUPLICAR -->
+                        <div id="payment-view-error" class="payment-state-view hidden font-mono">
+                            <div class="payment-error-box">
+                                <i data-lucide="alert-triangle" style="width: 44px; height: 44px; color: var(--red);"></i>
+                                <h3 style="color: #fff; font-size: 1.05rem; margin: 0;">No se pudo guardar tu comprobante</h3>
+                                <p id="payment-error-message" style="font-size: 0.8rem; color: var(--text-secondary); line-height: 1.5; margin: 0;">
+                                    Ocurrió un problema de conexión con el servidor. Tu solicitud aún NO ha sido registrada.
+                                </p>
+                                <div style="font-size: 0.72rem; color: var(--text-muted); background: rgba(0,0,0,0.4); border: 1px solid rgba(255,255,255,0.12); padding: 7px 12px; border-radius: 6px; width: 100%;">
+                                    Referencia protegida contra duplicados: <strong id="payment-error-draft-id" style="color: var(--cyan);">--</strong>
+                                </div>
+                                <div style="display: flex; gap: 10px; width: 100%; margin-top: 6px; flex-wrap: wrap;">
+                                    <button type="button" onclick="returnToPaymentStepFromError()" style="flex: 1; min-width: 130px; padding: 11px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.22); background: rgba(255,255,255,0.06); color: #fff; font-family: var(--font-mono); font-size: 0.76rem; font-weight: 700; cursor: pointer;">
+                                        ← EDITAR ARCHIVO
+                                    </button>
+                                    <button type="button" onclick="retryB2bTransferPayment()" class="btn-commercial btn-commercial-cyan" style="flex: 2; min-width: 180px; padding: 11px; font-weight: bold; font-size: 0.82rem; display: flex; align-items: center; justify-content: center; gap: 6px;">
+                                        <i data-lucide="refresh-cw" style="width: 15px; height: 15px;"></i> REINTENTAR SIN DUPLICAR
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- VISTA 4: COMPROBANTE RECIBIDO (SOLO TRAS CONFIRMACIÓN REAL EN SUPABASE) -->
                         <div id="payment-view-success" class="payment-state-view hidden font-mono">
                             <div class="success-icon-wrap" style="text-align: center;">
-                                <i data-lucide="clock" class="text-warning-glow spinner-slow" style="width: 50px; height: 50px; filter: drop-shadow(0 0 10px rgba(255, 179, 0, 0.45)); display: inline-block;"></i>
+                                <i data-lucide="clock" class="text-warning-glow spinner-slow" style="width: 48px; height: 48px; filter: drop-shadow(0 0 10px rgba(255, 179, 0, 0.45)); display: inline-block;"></i>
                             </div>
-                            <h3 class="text-warning-glow" style="margin-top: 15px; font-size: 1.1rem; text-align: center; text-shadow: 0 0 10px rgba(255, 179, 0, 0.25);">¡COMPROBANTE REGISTRADO!</h3>
-                            <p class="text-muted" style="font-size: 0.7rem; margin-top: 5px; text-align: center; line-height: 1.4;">La copia de la transferencia ha sido enviada para verificación. Tu solicitud se encuentra en estado <strong>Pendiente de Verificación</strong> y usualmente se procesa en <strong>1 a 24 horas hábiles</strong>.</p>
+                            <h3 class="text-warning-glow" style="margin-top: 14px; font-size: 1.08rem; text-align: center; text-shadow: 0 0 10px rgba(255, 179, 0, 0.25);">Comprobante recibido, pendiente de validación</h3>
+                            <p style="font-size: 0.78rem; color: var(--text-secondary); margin-top: 6px; text-align: center; line-height: 1.5;">
+                                Tu comprobante y solicitud quedaron guardados correctamente en nuestros servidores. Un administrador validará el depósito y activará tu membresía en un plazo habitual de <strong style="color: #fff;">1 a 24 horas hábiles</strong>.
+                            </p>
                             
-                            <!-- Alertas de Envío y Canales Activos -->
-                            <div class="hud-alerts-box font-mono" style="margin-top: 12px; padding: 8px 12px; border: 1.5px solid rgba(0, 240, 255, 0.15); background: rgba(0, 240, 255, 0.03); border-radius: 6px; font-size: 0.65rem; text-align: left; line-height: 1.4; color: var(--text-secondary); box-shadow: 0 0 10px rgba(0, 240, 255, 0.05);">
-                                <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 4px;">
-                                    <span style="color: var(--neon-emerald); font-weight: bold;">✔ E-mail Despachado:</span>
-                                    <span>Notificación de auditoría bancaria transmitida a <strong>valorgt.ai@gmail.com</strong></span>
+                            <div class="payment-receipt" style="margin-top: 14px; background: rgba(255,255,255,0.05); border: 1px solid rgba(0,240,255,0.25); border-radius: 8px; padding: 12px; font-size: 0.78rem;">
+                                <div class="receipt-row" style="display: flex; justify-content: space-between; margin-bottom: 6px;">
+                                    <span class="r-lbl" style="color: var(--text-secondary);">Código Transacción:</span>
+                                    <span class="r-val" id="receipt-auth-code" style="color: #fff; font-weight: 700;">#TXN-74920</span>
                                 </div>
-                                <div style="display: flex; align-items: center; gap: 6px;">
-                                    <span style="color: var(--cyan); font-weight: bold;">💬 WhatsApp Listo:</span>
-                                    <span>Canal directo configurado para enviar comprobante al <strong>+502 4041-6471</strong></span>
+                                <div class="receipt-row" style="display: flex; justify-content: space-between; margin-bottom: 6px;">
+                                    <span class="r-lbl" style="color: var(--text-secondary);">Plan y Ciclo:</span>
+                                    <span class="r-val" id="receipt-ref-code" style="color: #fff; font-weight: 700;">Plan Pro</span>
                                 </div>
-                            </div>
-                            
-                            <div class="payment-receipt" style="margin-top: 15px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 10px; font-size: 0.75rem;">
-                                <div class="receipt-row" style="display: flex; justify-content: space-between; margin-bottom: 5px;">
-                                    <span class="r-lbl">Código Transacción:</span>
-                                    <span class="r-val" id="receipt-auth-code" style="color: #fff;">#TXN-74920</span>
+                                <div class="receipt-row" style="display: flex; justify-content: space-between; margin-bottom: 6px;">
+                                    <span class="r-lbl" style="color: var(--text-secondary);">Estado Actual:</span>
+                                    <span class="r-val" style="color: var(--orange); font-weight: 700;">PENDIENTE DE VALIDACIÓN</span>
                                 </div>
-                                <div class="receipt-row" style="display: flex; justify-content: space-between; margin-bottom: 5px;">
-                                    <span class="r-lbl">Plan Solicitado:</span>
-                                    <span class="r-val" id="receipt-ref-code" style="color: #fff;">Plan Pro</span>
-                                </div>
-                                <div class="receipt-row" style="display: flex; justify-content: space-between; font-weight: bold; border-top: 1px dashed rgba(255,255,255,0.2); padding-top: 5px; margin-top: 5px;">
-                                    <span class="r-lbl">Monto Reportado:</span>
+                                <div class="receipt-row" style="display: flex; justify-content: space-between; font-weight: bold; border-top: 1px dashed rgba(255,255,255,0.2); padding-top: 7px; margin-top: 6px;">
+                                    <span class="r-lbl" style="color: #fff;">Monto Registrado:</span>
                                     <span class="r-val text-cyan" id="receipt-amount-val">Q235.00</span>
                                 </div>
                             </div>
 
                             <!-- Botón para reportar el pago por WhatsApp al admin -->
-                            <a href="#" id="success-whatsapp-admin-btn" target="_blank" class="btn-whatsapp" style="display: flex; align-items: center; justify-content: center; gap: 8px; text-decoration: none; border-radius: 6px; font-size: 0.78rem; font-weight: bold; padding: 12px; width: 100%; box-sizing: border-box; text-align: center; transition: all 0.3s; margin-top: 15px; box-shadow: 0 0 12px rgba(37, 211, 102, 0.3);">
-                                <i data-lucide="message-square"></i> NOTIFICAR COMPROBANTE AL ADMIN POR WHATSAPP
+                            <a href="#" id="success-whatsapp-admin-btn" target="_blank" class="btn-whatsapp" style="display: flex; align-items: center; justify-content: center; gap: 8px; text-decoration: none; border-radius: 8px; font-size: 0.78rem; font-weight: bold; padding: 12px; width: 100%; box-sizing: border-box; text-align: center; transition: all 0.3s; margin-top: 14px; box-shadow: 0 0 12px rgba(37, 211, 102, 0.3);">
+                                <i data-lucide="message-square"></i> NOTIFICAR COMPROBANTE POR WHATSAPP
                             </a>
 
-                            <!-- Contacto de Soporte Adicional -->
-                            <div style="text-align: center; margin-top: 10px;">
-                                <a href="https://wa.me/50247996413?text=Hola%20ValorGT%2C%20tengo%20una%20duda%20o%20necesito%20soporte%20sobre%20mi%20registro/suscripci%C3%B3n%20en%20ValorGT%20AI..." target="_blank" style="font-size: 0.65rem; color: #25D366; text-decoration: none; display: inline-flex; align-items: center; gap: 4px; font-weight: bold; transition: opacity 0.2s;" onmouseover="this.style.opacity='0.8'" onmouseout="this.style.opacity='1'">
-                                    <i data-lucide="message-square" style="width: 11px; height: 11px;"></i> ¿Dudas o necesitas soporte? WhatsApp: +502 4041-6471
-                                </a>
-                            </div>
-
-                            <button class="btn-commercial btn-commercial-cyan" style="width: 100%; margin-top: 12px; border-color: rgba(255,255,255,0.15); background: rgba(255,255,255,0.05);" onclick="closePaymentModal()">
-                                <i data-lucide="check"></i> Regresar a la Consola
+                            <button type="button" class="btn-commercial btn-commercial-cyan" style="width: 100%; margin-top: 10px; padding: 11px; font-weight: 700;" onclick="closePaymentModal(); switchCommercialTab('suscripcion');">
+                                <i data-lucide="check-circle" style="width: 15px; height: 15px;"></i> VER ESTADO DE MI MEMBRESÍA
                             </button>
                         </div>
                     </div>
@@ -5181,42 +5374,49 @@
                 <button class="drawer-close" onclick="toggleMobileMenu()">&times;</button>
             </div>
             
-            <nav class="drawer-nav font-mono">
-                <button class="drawer-item active" onclick="switchViewMobile('home')">
-                    <i data-lucide="home"></i> <span>Inicio (Home)</span>
+            <nav class="drawer-nav" aria-label="Menú móvil">
+                <div class="drawer-group-label">Explorar</div>
+                <button id="drawer-btn-home" class="drawer-item active" onclick="switchViewMobile('home')">
+                    <i data-lucide="home"></i> <span>Inicio</span>
                 </button>
-                <button class="drawer-item" onclick="switchViewMobile('dashboard')">
+                <button id="drawer-btn-dashboard" class="drawer-item" onclick="switchViewMobile('dashboard')">
                     <i data-lucide="brain"></i> <span>Tasa Inteligente</span>
                 </button>
-                <button class="drawer-item" onclick="switchViewMobile('heatmap')">
-                    <i data-lucide="map-pin"></i> <span>Radar de Calor</span>
-                </button>
-                <button class="drawer-item" onclick="switchViewMobile('catalog')">
+                <button id="drawer-btn-catalog" class="drawer-item" onclick="switchViewMobile('catalog')">
                     <i data-lucide="compass"></i> <span>Catálogo General</span>
                 </button>
-                <button class="drawer-item" onclick="switchViewMobile('mortgage')">
+                <button id="drawer-btn-heatmap" class="drawer-item" onclick="switchViewMobile('heatmap')">
+                    <i data-lucide="map-pin"></i> <span>Radar de Calor</span>
+                </button>
+
+                <div class="drawer-group-label">Inversión</div>
+                <button id="drawer-btn-mortgage" class="drawer-item" onclick="switchViewMobile('mortgage')">
                     <i data-lucide="calculator"></i> <span>Simulador Hipotecario</span>
                 </button>
-                <button class="drawer-item" onclick="switchViewMobile('investor')">
-                    <i data-lucide="trending-up"></i> <span>Terminal de Inversión</span>
+                <button id="drawer-btn-investor" class="drawer-item" onclick="switchViewMobile('investor')">
+                    <i data-lucide="trending-up"></i> <span>Terminal Inversión</span>
                 </button>
-                <button class="drawer-item" onclick="switchViewMobile('portfolio')">
+                <button id="drawer-btn-portfolio" class="drawer-item" onclick="switchViewMobile('portfolio')">
                     <i data-lucide="wallet"></i> <span>Portafolio IA</span>
                 </button>
-                <button class="drawer-item" onclick="switchViewMobile('subscriptions')">
-                    <i data-lucide="award"></i> <span>Planes de Suscripción</span>
+
+                <div class="drawer-group-label">Mi Cuenta</div>
+                <button id="drawer-btn-subscriptions" class="drawer-item" onclick="switchViewMobile('subscriptions')">
+                    <i data-lucide="award"></i> <span>Planes y Precios</span>
                 </button>
-                <button class="drawer-item" onclick="switchViewMobile('commercial')">
+                <button id="drawer-btn-commercial" class="drawer-item" onclick="switchViewMobile('commercial')">
                     <i data-lucide="briefcase"></i> <span>Área de Ingreso</span>
                 </button>
-                <button class="drawer-item" onclick="switchViewMobile('disclaimer')">
-                    <i data-lucide="scale"></i> <span>Disclaimer Legal</span>
+                <button id="drawer-btn-admin" class="drawer-item" onclick="switchViewMobile('admin')" style="display: none;">
+                    <i data-lucide="shield-alert"></i> <span>Consola Admin</span>
                 </button>
-                <button class="drawer-item" onclick="switchViewMobile('tutorials')">
+
+                <div class="drawer-group-label">Ayuda</div>
+                <button id="drawer-btn-tutorials" class="drawer-item" onclick="switchViewMobile('tutorials')">
                     <i data-lucide="clapperboard"></i> <span>Video Guías</span>
                 </button>
-                <button id="drawer-btn-admin" class="drawer-item" onclick="switchViewMobile('admin')" style="display: none;">
-                    <i data-lucide="shield-alert"></i> <span>Consola Global Admin</span>
+                <button id="drawer-btn-disclaimer" class="drawer-item" onclick="switchViewMobile('disclaimer')">
+                    <i data-lucide="scale"></i> <span>Aviso Legal</span>
                 </button>
             </nav>
             
@@ -5236,26 +5436,26 @@
         </div>
     </div>
 
-    <nav id="mobile-bottom-nav" class="mobile-bottom-nav font-mono">
+    <nav id="mobile-bottom-nav" class="mobile-bottom-nav font-mono" aria-label="Accesos rápidos móvil">
         <button id="mobile-nav-btn-home" class="mobile-nav-item active" onclick="switchView('home')">
             <i data-lucide="home"></i>
-            <span>Home</span>
+            <span>Inicio</span>
         </button>
-        <button id="mobile-nav-btn-heatmap" class="mobile-nav-item" onclick="switchView('heatmap')">
-            <i data-lucide="map-pin"></i>
-            <span>Radar</span>
+        <button id="mobile-nav-btn-dashboard" class="mobile-nav-item" onclick="switchView('dashboard')">
+            <i data-lucide="brain"></i>
+            <span>Tasar</span>
         </button>
         <button id="mobile-nav-btn-catalog" class="mobile-nav-item" onclick="switchView('catalog')">
             <i data-lucide="compass"></i>
             <span>Catálogo</span>
         </button>
+        <button id="mobile-nav-btn-heatmap" class="mobile-nav-item" onclick="switchView('heatmap')">
+            <i data-lucide="map-pin"></i>
+            <span>Radar</span>
+        </button>
         <button id="mobile-nav-btn-commercial" class="mobile-nav-item" onclick="switchView('commercial')">
             <i data-lucide="briefcase"></i>
-            <span>Ingreso</span>
-        </button>
-        <button id="mobile-nav-btn-portfolio" class="mobile-nav-item" onclick="switchView('portfolio')">
-            <i data-lucide="wallet"></i>
-            <span>Portafolio</span>
+            <span>Cuenta</span>
         </button>
     </nav>
 
@@ -5466,7 +5666,7 @@
     <script src="mockData.js?v=12.0"></script>
     <script src="charts.js?v=12.0"></script>
     <script src="map.js?v=13.0"></script>
-    <script src="app.v21.js?v=23.1"></script>
+    <script src="app.v21.js?v=23.2"></script>
     <script>
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', function() {
