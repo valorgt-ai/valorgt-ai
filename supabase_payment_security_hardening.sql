@@ -422,6 +422,10 @@ DECLARE
     v_uid uuid := (SELECT auth.uid());
     v_is_admin boolean := public.is_valorgt_admin();
     v_is_db_admin boolean := (current_user IN ('postgres', 'service_role', 'supabase_admin') AND v_uid IS NULL);
+    v_is_trusted_wallet_rpc boolean := (
+        current_user IN ('postgres', 'service_role', 'supabase_admin')
+        AND current_setting('valorgt.trusted_wallet_rpc', true) = '1'
+    );
 BEGIN
     IF v_is_admin OR v_is_db_admin THEN
         RETURN NEW;
@@ -459,6 +463,21 @@ BEGIN
     END IF;
 
     IF TG_OP = 'UPDATE' THEN
+        -- Permitir únicamente a RPCs confiables de billetera sincronizar usdt_balance
+        IF v_is_trusted_wallet_rpc THEN
+            IF NEW.role IS DISTINCT FROM OLD.role
+               OR NEW.plan IS DISTINCT FROM OLD.plan
+               OR NEW.status IS DISTINCT FROM OLD.status
+               OR NEW.is_founder_premium IS DISTINCT FROM OLD.is_founder_premium
+               OR NEW.subscription_started_at IS DISTINCT FROM OLD.subscription_started_at
+               OR NEW.subscription_expires_at IS DISTINCT FROM OLD.subscription_expires_at
+               OR NEW.last_payment_approved_at IS DISTINCT FROM OLD.last_payment_approved_at
+            THEN
+                RAISE EXCEPTION 'RPC de billetera no autorizado a modificar membresía.';
+            END IF;
+            RETURN NEW;
+        END IF;
+
         IF OLD.id <> v_uid OR NEW.id <> OLD.id THEN
             RAISE EXCEPTION 'No tienes permisos para modificar este perfil.';
         END IF;
