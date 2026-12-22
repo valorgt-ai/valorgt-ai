@@ -46,9 +46,9 @@ BEGIN
     SELECT count(*) INTO v_cnt
       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
      WHERE n.nspname = 'public'
-       AND c.relname IN ('profiles','payment_requests','saldos_oro','historial_oro','transactions','withdrawal_requests')
+       AND c.relname IN ('profiles','payment_requests','saldos_oro','historial_oro','transactions','withdrawal_requests','wallet_market_rates')
        AND c.relrowsecurity = true;
-    v_res := v_res || jsonb_build_object('all_6_tables_have_rls_enabled', (v_cnt = 6));
+    v_res := v_res || jsonb_build_object('all_7_tables_have_rls_enabled', (v_cnt = 7));
 
     SELECT count(*) INTO v_cnt
       FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
@@ -62,7 +62,7 @@ BEGIN
      WHERE n.nspname = 'public'
        AND p.proname IN (
            'is_valorgt_admin','is_receipt_locked','submit_payment_request','approve_payment_request',
-           'distribuir_airdrop_oro','extraer_oro','admin_adjust_xaut_wallet',
+           'distribuir_airdrop_oro','extraer_oro','admin_adjust_xaut_wallet','set_official_xaut_market_rates',
            'transfer_xaut_p2p','request_xaut_withdrawal','process_xaut_withdrawal','get_my_xaut_wallet_summary'
        )
        AND (p.proconfig IS NULL OR has_function_privilege('anon', p.oid, 'EXECUTE'));
@@ -235,13 +235,30 @@ BEGIN
         'wallet_p2p_overdraft_blocked', v_ok
     );
 
-    -- B4. Retiro: mínimo Q100 en servidor + idempotencia + rechazo con reembolso automático
-    BEGIN PERFORM public.request_xaut_withdrawal('REPRO-WTH-TINY', 0.0001, 'BI', '12345678', 'Monetaria', 2500.00, 7.78); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := true; END;
-    v_res := v_res || jsonb_build_object('wallet_withdrawal_min_q100_enforced', v_ok);
+    -- B4. Retiro: tasas del servidor (ignora tasas falsificadas del navegador) + mínimo Q100 + idempotencia + rechazo con reembolso
+    BEGIN PERFORM public.request_xaut_withdrawal('REPRO-WTH-TINY', 0.0001, 'BI', '12345678', 'Monetaria', 999999.00, 500.00); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := true; END;
+    v_res := v_res || jsonb_build_object('wallet_withdrawal_min_q100_enforced_ignoring_forged_rate', v_ok);
 
-    SELECT * INTO v_wth1 FROM public.request_xaut_withdrawal('REPRO-WTH-01', 0.0500, 'Banco Industrial', '2700012345', 'Monetaria', 2500.00, 7.78);
-    SELECT * INTO v_wth2 FROM public.request_xaut_withdrawal('REPRO-WTH-01', 0.0500, 'Banco Industrial', '2700012345', 'Monetaria', 2500.00, 7.78);
-    v_res := v_res || jsonb_build_object('wallet_withdrawal_idempotent', (v_wth1.id = v_wth2.id AND v_wth1.status = 'pendiente'));
+    SELECT * INTO v_wth1 FROM public.request_xaut_withdrawal('REPRO-WTH-01', 0.0500, 'Banco Industrial', '2700012345', 'Monetaria', 999999.00, 500.00);
+    SELECT * INTO v_wth2 FROM public.request_xaut_withdrawal('REPRO-WTH-01', 0.0500, 'Banco Industrial', '2700012345', 'Monetaria', 999999.00, 500.00);
+    v_res := v_res || jsonb_build_object(
+        'wallet_withdrawal_idempotent', (v_wth1.id = v_wth2.id AND v_wth1.status = 'pendiente'),
+        'wallet_withdrawal_uses_server_rates_not_client', (v_wth1.xaut_price_usd < 50000 AND v_wth1.exchange_rate <= 15.0)
+    );
+
+    -- B4b. Usuario normal no puede alterar wallet_market_rates; saldo SIMULADO bloqueado en retiro y en P2P
+    BEGIN PERFORM public.set_official_xaut_market_rates(99999, 10, 'hack'); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := true; END;
+    v_res := v_res || jsonb_build_object('wallet_non_admin_rate_update_blocked', v_ok);
+
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_admin.id::text, 'email', v_admin.email, 'role', 'authenticated')::text, true);
+    PERFORM public.admin_adjust_xaut_wallet('REPRO-SIM-B', 'credit', ARRAY[v_user_b.id], 1.0000, 2650.00, 'Saldo simulado prueba', 'simulado');
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_b.id::text, 'email', v_user_b.email, 'role', 'authenticated')::text, true);
+
+    BEGIN PERFORM public.request_xaut_withdrawal('REPRO-WTH-SIM', 0.1000, 'BI', '2700099999', 'Monetaria'); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := (SQLERRM ILIKE '%simulado%'); END;
+    v_res := v_res || jsonb_build_object('wallet_simulated_balance_withdrawal_blocked', v_ok);
+
+    BEGIN PERFORM public.transfer_xaut_p2p('REPRO-P2P-SIM', v_user_a.email, 0.1000); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := (SQLERRM ILIKE '%simulado%'); END;
+    v_res := v_res || jsonb_build_object('wallet_simulated_balance_p2p_blocked', v_ok);
 
     PERFORM set_config('request.jwt.claims', json_build_object('sub', v_admin.id::text, 'email', v_admin.email, 'role', 'authenticated')::text, true);
     v_proc1 := public.process_xaut_withdrawal(v_wth1.id, false, 'Rechazo prueba');

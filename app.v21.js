@@ -5313,9 +5313,7 @@ async function executeB2bUsdtTransfer(event) {
             const { data: txResult, error: rpcErr } = await supabaseClient.rpc('transfer_xaut_p2p', {
                 p_idempotency_key: idempotencyKey,
                 p_receiver_email: recipientEmail,
-                p_amount_xaut: amount,
-                p_xaut_price_usd: currentAirdropXautPrice || 2380.00,
-                p_exchange_rate: exchangeRate || 7.78
+                p_amount_xaut: amount
             });
 
             if (rpcErr || !txResult) {
@@ -12357,9 +12355,7 @@ async function executeB2bWithdrawal(event) {
             p_amount_xaut: amount,
             p_bank_name: bank,
             p_account_number: account,
-            p_account_type: type,
-            p_xaut_price_usd: xautPrice,
-            p_exchange_rate: exchangeRate || 7.78
+            p_account_type: type
         });
 
         if (wthErr || !wthRow || !wthRow.id) {

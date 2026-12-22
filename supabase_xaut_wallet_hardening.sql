@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS public.withdrawal_requests (
     fee_gtq numeric(12, 2) NOT NULL CHECK (fee_gtq >= 0),
     net_gtq numeric(12, 2) NOT NULL CHECK (net_gtq >= 100.00),
     asset_mode text NOT NULL DEFAULT 'credito_interno' CHECK (asset_mode IN ('credito_interno', 'oro_custodiado', 'simulado')),
+    rate_source text NOT NULL DEFAULT 'valor_gt_server_oracle',
     status text NOT NULL DEFAULT 'pendiente' CHECK (status IN ('pendiente', 'pagado', 'rechazado')),
     idempotency_key text UNIQUE,
     created_at timestamptz NOT NULL DEFAULT now(),
@@ -116,6 +117,27 @@ CREATE TABLE IF NOT EXISTS public.withdrawal_requests (
     reviewed_by uuid REFERENCES auth.users(id),
     admin_notes text
 );
+
+ALTER TABLE public.withdrawal_requests
+    ADD COLUMN IF NOT EXISTS rate_source text NOT NULL DEFAULT 'valor_gt_server_oracle';
+
+CREATE TABLE IF NOT EXISTS public.wallet_market_rates (
+    id text PRIMARY KEY,
+    xaut_price_usd numeric(12, 2) NOT NULL CHECK (xaut_price_usd > 0 AND xaut_price_usd <= 50000),
+    exchange_rate_gtq numeric(10, 4) NOT NULL CHECK (exchange_rate_gtq >= 5.0 AND exchange_rate_gtq <= 15.0),
+    is_active boolean NOT NULL DEFAULT true,
+    source text NOT NULL DEFAULT 'valor_gt_server_oracle',
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    updated_by uuid REFERENCES auth.users(id)
+);
+
+INSERT INTO public.wallet_market_rates (id, xaut_price_usd, exchange_rate_gtq, is_active, source, updated_at)
+VALUES ('xaut_gtq', 2650.00, 7.7800, true, 'valor_gt_server_oracle', now())
+ON CONFLICT (id) DO NOTHING;
+
+CREATE INDEX IF NOT EXISTS idx_wallet_market_rates_updated_by
+    ON public.wallet_market_rates (updated_by)
+    WHERE updated_by IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_withdrawal_requests_user_created
     ON public.withdrawal_requests (usuario_id, created_at DESC);
@@ -157,6 +179,7 @@ ALTER TABLE public.saldos_oro ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.historial_oro ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.transactions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.withdrawal_requests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.wallet_market_rates ENABLE ROW LEVEL SECURITY;
 
 DO $$
 DECLARE
@@ -166,11 +189,16 @@ BEGIN
         SELECT tablename, policyname
         FROM pg_policies
         WHERE schemaname = 'public'
-          AND tablename IN ('saldos_oro', 'historial_oro', 'transactions', 'withdrawal_requests')
+          AND tablename IN ('saldos_oro', 'historial_oro', 'transactions', 'withdrawal_requests', 'wallet_market_rates')
     LOOP
         EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', pol.policyname, pol.tablename);
     END LOOP;
 END $$;
+
+CREATE POLICY "wallet_market_rates_select_authenticated"
+ON public.wallet_market_rates FOR SELECT
+TO authenticated
+USING (true);
 
 CREATE POLICY "saldos_oro_select_owner_or_admin"
 ON public.saldos_oro FOR SELECT
@@ -597,13 +625,57 @@ $$;
 REVOKE ALL ON FUNCTION public.admin_adjust_xaut_wallet(text, text, uuid[], numeric, numeric, text, text) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.admin_adjust_xaut_wallet(text, text, uuid[], numeric, numeric, text, text) TO authenticated;
 
--- 8. RPCs ATÓMICOS PARA USUARIOS AUTENTICADOS (P2P, RETIROS, PROCESAMIENTO ADMIN Y RESUMEN)
+-- 8. RPCs ATÓMICOS PARA USUARIOS AUTENTICADOS (TASAS EXCLUSIVAS DE SERVIDOR + BLOQUEO DE SALDOS SIMULADOS)
+CREATE OR REPLACE FUNCTION public.set_official_xaut_market_rates(
+    p_xaut_price_usd numeric,
+    p_exchange_rate_gtq numeric,
+    p_source text DEFAULT 'valor_gt_admin_verified'
+)
+RETURNS public.wallet_market_rates
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_row public.wallet_market_rates;
+BEGIN
+    IF NOT public.is_valorgt_admin() THEN
+        RAISE EXCEPTION 'Acceso denegado: solo un administrador autorizado puede actualizar las tasas oficiales.';
+    END IF;
+
+    IF coalesce(p_xaut_price_usd, 0) <= 0 OR p_xaut_price_usd > 50000 THEN
+        RAISE EXCEPTION 'Precio XAUt fuera de rango permitido.';
+    END IF;
+
+    IF coalesce(p_exchange_rate_gtq, 0) < 5.0 OR p_exchange_rate_gtq > 15.0 THEN
+        RAISE EXCEPTION 'Tipo de cambio GTQ fuera de rango permitido.';
+    END IF;
+
+    INSERT INTO public.wallet_market_rates (id, xaut_price_usd, exchange_rate_gtq, is_active, source, updated_at, updated_by)
+    VALUES ('xaut_gtq', round(p_xaut_price_usd, 2), round(p_exchange_rate_gtq, 4), true, coalesce(nullif(trim(p_source), ''), 'valor_gt_admin_verified'), now(), (SELECT auth.uid()))
+    ON CONFLICT (id)
+    DO UPDATE SET
+        xaut_price_usd = EXCLUDED.xaut_price_usd,
+        exchange_rate_gtq = EXCLUDED.exchange_rate_gtq,
+        is_active = true,
+        source = EXCLUDED.source,
+        updated_at = now(),
+        updated_by = (SELECT auth.uid())
+    RETURNING * INTO v_row;
+
+    RETURN v_row;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.set_official_xaut_market_rates(numeric, numeric, text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.set_official_xaut_market_rates(numeric, numeric, text) TO authenticated;
+
 CREATE OR REPLACE FUNCTION public.transfer_xaut_p2p(
     p_idempotency_key text,
     p_receiver_email text,
     p_amount_xaut numeric,
-    p_xaut_price_usd numeric DEFAULT 2380.00,
-    p_exchange_rate numeric DEFAULT 7.78
+    p_xaut_price_usd numeric DEFAULT NULL,
+    p_exchange_rate numeric DEFAULT NULL
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -614,6 +686,7 @@ DECLARE
     v_sender_id uuid := (SELECT auth.uid());
     v_sender record;
     v_receiver record;
+    v_rate public.wallet_market_rates;
     v_existing public.transactions;
     v_first_id uuid;
     v_second_id uuid;
@@ -632,7 +705,7 @@ BEGIN
         RAISE EXCEPTION 'Se requiere clave de idempotencia para evitar transferencias duplicadas.';
     END IF;
 
-    IF coalesce(p_amount_xaut, 0) <= 0 OR coalesce(p_xaut_price_usd, 0) <= 0 THEN
+    IF coalesce(p_amount_xaut, 0) <= 0 THEN
         RAISE EXCEPTION 'El monto a transferir debe ser mayor a cero.';
     END IF;
 
@@ -649,6 +722,15 @@ BEGIN
             'new_balance_xaut', v_new_sender_bal,
             'already_processed', true
         );
+    END IF;
+
+    SELECT * INTO v_rate
+      FROM public.wallet_market_rates
+     WHERE id = 'xaut_gtq'
+       AND is_active = true;
+
+    IF NOT FOUND OR v_rate.xaut_price_usd <= 0 OR v_rate.exchange_rate_gtq <= 0 THEN
+        RAISE EXCEPTION 'Las tasas oficiales del servidor no estan disponibles.';
     END IF;
 
     SELECT id, email, name INTO v_sender FROM public.profiles WHERE id = v_sender_id;
@@ -678,12 +760,16 @@ BEGIN
     SELECT balance_xaut, asset_mode INTO v_sender_bal, v_sender_mode
       FROM public.saldos_oro WHERE usuario_id = v_sender_id;
 
+    IF lower(coalesce(v_sender_mode, 'simulado')) = 'simulado' THEN
+        RAISE EXCEPTION 'Operacion rechazada: un saldo simulado no puede transferirse a otra cuenta.';
+    END IF;
+
     IF v_sender_bal < p_amount_xaut THEN
         RAISE EXCEPTION 'Fondos insuficientes: saldo disponible % XAUt, monto solicitado % XAUt.', v_sender_bal, p_amount_xaut;
     END IF;
 
     v_new_sender_bal := v_sender_bal - p_amount_xaut;
-    v_usd := round(p_amount_xaut * p_xaut_price_usd, 2);
+    v_usd := round(p_amount_xaut * v_rate.xaut_price_usd, 2);
     v_ref := 'VGT-P2P-' || upper(substr(md5(trim(p_idempotency_key) || v_sender_id::text), 1, 10));
 
     UPDATE public.saldos_oro SET balance_xaut = v_new_sender_bal, updated_at = now() WHERE usuario_id = v_sender_id;
@@ -699,11 +785,11 @@ BEGIN
         usuario_id, tipo, movement_type, monto_usd, monto_xaut, delta_xaut, precio_pivote_xaut,
         asset_mode, actor_id, counterparty_id, reason, idempotency_key, reference_code, fecha
     ) VALUES (
-        v_sender_id, 'canje', 'transferencia_enviada', v_usd, p_amount_xaut, -p_amount_xaut, p_xaut_price_usd,
+        v_sender_id, 'canje', 'transferencia_enviada', v_usd, p_amount_xaut, -p_amount_xaut, v_rate.xaut_price_usd,
         v_sender_mode, v_sender_id, v_receiver.id, 'Transferencia interna P2P enviada a ' || v_receiver.email,
         trim(p_idempotency_key) || ':out', v_ref, now()
     ), (
-        v_receiver.id, 'airdrop_mensual', 'transferencia_recibida', v_usd, p_amount_xaut, p_amount_xaut, p_xaut_price_usd,
+        v_receiver.id, 'airdrop_mensual', 'transferencia_recibida', v_usd, p_amount_xaut, p_amount_xaut, v_rate.xaut_price_usd,
         v_sender_mode, v_sender_id, v_sender_id, 'Transferencia interna P2P recibida de ' || coalesce(v_sender.email, ''),
         trim(p_idempotency_key) || ':in', v_ref, now()
     );
@@ -713,7 +799,7 @@ BEGIN
         xaut_price, exchange_rate, idempotency_key, asset_mode, created_at
     ) VALUES (
         v_sender_id, v_receiver.id, coalesce(v_sender.email, ''), v_receiver.email, p_amount_xaut, v_ref,
-        p_xaut_price_usd, coalesce(nullif(p_exchange_rate, 0), 7.78), trim(p_idempotency_key), v_sender_mode, now()
+        v_rate.xaut_price_usd, v_rate.exchange_rate_gtq, trim(p_idempotency_key), v_sender_mode, now()
     );
 
     RETURN jsonb_build_object(
@@ -722,6 +808,8 @@ BEGIN
         'receiver_email', v_receiver.email,
         'receiver_name', v_receiver.name,
         'new_balance_xaut', v_new_sender_bal,
+        'xaut_price_usd', v_rate.xaut_price_usd,
+        'exchange_rate_gtq', v_rate.exchange_rate_gtq,
         'asset_mode', v_sender_mode,
         'already_processed', false
     );
@@ -737,8 +825,8 @@ CREATE OR REPLACE FUNCTION public.request_xaut_withdrawal(
     p_bank_name text,
     p_account_number text,
     p_account_type text,
-    p_xaut_price_usd numeric DEFAULT 2380.00,
-    p_exchange_rate numeric DEFAULT 7.78
+    p_xaut_price_usd numeric DEFAULT NULL,
+    p_exchange_rate numeric DEFAULT NULL
 )
 RETURNS public.withdrawal_requests
 LANGUAGE plpgsql
@@ -748,6 +836,7 @@ AS $$
 DECLARE
     v_uid uuid := (SELECT auth.uid());
     v_existing public.withdrawal_requests;
+    v_rate public.wallet_market_rates;
     v_bal numeric(18, 8);
     v_mode text;
     v_new_bal numeric(18, 8);
@@ -776,21 +865,21 @@ BEGIN
         RETURN v_existing;
     END IF;
 
-    IF coalesce(p_amount_xaut, 0) <= 0 OR coalesce(p_xaut_price_usd, 0) <= 0 OR coalesce(p_exchange_rate, 0) <= 0 THEN
-        RAISE EXCEPTION 'Monto, cotizacion y tipo de cambio deben ser mayores a cero.';
+    IF coalesce(p_amount_xaut, 0) <= 0 THEN
+        RAISE EXCEPTION 'El monto XAUt a retirar debe ser mayor a cero.';
     END IF;
 
     IF length(v_acc) < 4 OR coalesce(trim(p_bank_name), '') = '' OR coalesce(trim(p_account_type), '') = '' THEN
         RAISE EXCEPTION 'Datos bancarios incompletos.';
     END IF;
 
-    v_gross_usd := round(p_amount_xaut * p_xaut_price_usd, 2);
-    v_gross_gtq := round(v_gross_usd * p_exchange_rate, 2);
-    v_fee_gtq := round(v_gross_gtq * 0.04, 2);
-    v_net_gtq := round(v_gross_gtq - v_fee_gtq, 2);
+    SELECT * INTO v_rate
+      FROM public.wallet_market_rates
+     WHERE id = 'xaut_gtq'
+       AND is_active = true;
 
-    IF v_net_gtq < 100.00 THEN
-        RAISE EXCEPTION 'Retiro minimo no alcanzado: el monto neto (Q%) debe ser al menos Q100.00.', v_net_gtq;
+    IF NOT FOUND OR v_rate.xaut_price_usd <= 0 OR v_rate.exchange_rate_gtq <= 0 THEN
+        RAISE EXCEPTION 'Las tasas oficiales de liquidacion no estan disponibles en el servidor. Intenta mas tarde.';
     END IF;
 
     SELECT balance_xaut, asset_mode INTO v_bal, v_mode
@@ -798,8 +887,21 @@ BEGIN
      WHERE usuario_id = v_uid
      FOR UPDATE;
 
+    IF lower(coalesce(v_mode, 'simulado')) = 'simulado' OR lower(coalesce(v_mode, '')) NOT IN ('credito_interno', 'oro_custodiado') THEN
+        RAISE EXCEPTION 'Operacion rechazada: un saldo simulado o no verificable no puede retirarse a cuenta bancaria.';
+    END IF;
+
     IF v_bal IS NULL OR v_bal < p_amount_xaut THEN
         RAISE EXCEPTION 'Fondos insuficientes: saldo disponible % XAUt, solicitado % XAUt.', coalesce(v_bal, 0), p_amount_xaut;
+    END IF;
+
+    v_gross_usd := round(p_amount_xaut * v_rate.xaut_price_usd, 2);
+    v_gross_gtq := round(v_gross_usd * v_rate.exchange_rate_gtq, 2);
+    v_fee_gtq := round(v_gross_gtq * 0.04, 2);
+    v_net_gtq := round(v_gross_gtq - v_fee_gtq, 2);
+
+    IF v_net_gtq < 100.00 THEN
+        RAISE EXCEPTION 'Retiro minimo no alcanzado: el monto neto (Q%) calculado con tasa oficial del servidor debe ser al menos Q100.00.', v_net_gtq;
     END IF;
 
     v_new_bal := v_bal - p_amount_xaut;
@@ -816,7 +918,7 @@ BEGIN
         usuario_id, tipo, movement_type, monto_usd, monto_xaut, delta_xaut, precio_pivote_xaut,
         asset_mode, actor_id, reason, idempotency_key, reference_code, fecha
     ) VALUES (
-        v_uid, 'canje', 'retiro_solicitado', v_gross_usd, p_amount_xaut, -p_amount_xaut, p_xaut_price_usd,
+        v_uid, 'canje', 'retiro_solicitado', v_gross_usd, p_amount_xaut, -p_amount_xaut, v_rate.xaut_price_usd,
         v_mode, v_uid, 'Solicitud de retiro bancario (' || trim(p_bank_name) || ' ' || v_masked || ')',
         trim(p_idempotency_key) || ':wth', v_ref, now()
     );
@@ -824,11 +926,11 @@ BEGIN
     INSERT INTO public.withdrawal_requests (
         id, usuario_id, bank_name, account_number_masked, account_number, account_type,
         amount_xaut, xaut_price_usd, exchange_rate, gross_gtq, fee_gtq, net_gtq,
-        asset_mode, status, idempotency_key, created_at
+        asset_mode, rate_source, status, idempotency_key, created_at
     ) VALUES (
         v_ref, v_uid, trim(p_bank_name), v_masked, v_acc, trim(p_account_type),
-        p_amount_xaut, p_xaut_price_usd, p_exchange_rate, v_gross_gtq, v_fee_gtq, v_net_gtq,
-        v_mode, 'pendiente', trim(p_idempotency_key), now()
+        p_amount_xaut, v_rate.xaut_price_usd, v_rate.exchange_rate_gtq, v_gross_gtq, v_fee_gtq, v_net_gtq,
+        v_mode, v_rate.source, 'pendiente', trim(p_idempotency_key), now()
     )
     RETURNING * INTO v_result;
 
