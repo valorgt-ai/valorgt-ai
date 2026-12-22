@@ -390,48 +390,8 @@ function saveLocalPropertiesToStorage() {
 let b2bWithdrawals = [];
 
 function loadUserWithdrawals(email) {
-    if (!email) {
-        b2bWithdrawals = [];
-        return;
-    }
-    const emailLower = email.toLowerCase();
-
-    // Auto-limpieza de única vez para la cuenta de Maria Bedoya para iniciar de cero
-    if (emailLower === 'laura.m.94@hotmail.com' && !localStorage.getItem('valorgt_maria_reset_v2')) {
-        localStorage.removeItem(`valorgt_withdrawals_${emailLower}`);
-        localStorage.removeItem(`valorgt_transfers_${emailLower}`);
-        localStorage.removeItem(`valorgt_airdrops_${emailLower}`);
-        localStorage.setItem('valorgt_maria_reset_v2', 'true');
-    }
-
-    const storageKey = `valorgt_withdrawals_${emailLower}`;
-    const stored = localStorage.getItem(storageKey);
-    if (stored) {
-        try {
-            b2bWithdrawals = JSON.parse(stored);
-        } catch (e) {
-            console.error("Error al parsear retiros de localStorage:", e);
-            b2bWithdrawals = [];
-        }
-    } else {
-        // Si el usuario explícitamente limpió su historial, no re-inicializar el demo
-        if (localStorage.getItem(`valorgt_withdrawals_cleared_${emailLower}`) === 'true') {
-            b2bWithdrawals = [];
-            return;
-        }
-
-        // Cargar registros demo por defecto únicamente para las cuentas demo
-        const demoEmails = ['agente@valorgt.com', 'ana@estevezinmobiliaria.com', 'roberto@inversionesrv.com', 'sofia@alianzagt.com'];
-        if (demoEmails.includes(emailLower)) {
-            b2bWithdrawals = [
-                { ref: 'WTH-984021', date: '2026-05-25 09:12', bank: 'Banco Industrial', account: '••••4820', amountXAUt: 0.0450, feeGTQ: 32.20, netGTQ: 772.80, status: 'Aprobado' },
-                { ref: 'WTH-304910', date: '2026-05-28 10:15', bank: 'G&T Continental', account: '••••8953', amountXAUt: 0.0200, feeGTQ: 14.30, netGTQ: 343.30, status: 'Pendiente' }
-            ];
-            localStorage.setItem(storageKey, JSON.stringify(b2bWithdrawals));
-        } else {
-            b2bWithdrawals = [];
-        }
-    }
+    // Los retiros reales provienen exclusivamente de la tabla protegida public.withdrawal_requests en Supabase
+    b2bWithdrawals = [];
 }
 let pendingPaymentType = null; // 'subscription' | 'ad'
 let pendingPaymentTarget = null; // 'basico' | 'pro' | 'vip' o un objeto { propertyId, zone }
@@ -5344,86 +5304,42 @@ async function executeB2bUsdtTransfer(event) {
         return;
     }
 
-    const txHash = "0x" + Array.from({ length: 40 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
-
-    // SI SUPABASE ESTÁ ACTIVO, HACER LA TRANSFERENCIA PERSISTENTE
-    if (isSupabaseActive) {
+    // SI SUPABASE ESTÁ ACTIVO, EJECUTAR TRANSFERENCIA ATÓMICA EN SERVIDOR (transfer_xaut_p2p)
+    if (isSupabaseActive && supabaseClient) {
         try {
-            // Asegurar que el precio de XAUT esté actualizado antes de realizar la transacción
             await fetchXautPriceForAirdrop();
+            const idempotencyKey = 'P2P-' + Date.now().toString(36).toUpperCase() + '-' + Math.floor(100000 + Math.random() * 900000);
 
-            // A. Buscar destinatario en Supabase
-            const { data: recipientProfile, error: searchErr } = await supabaseClient
-                .from('profiles')
-                .select('*')
-                .eq('email', recipientEmail)
-                .single();
+            const { data: txResult, error: rpcErr } = await supabaseClient.rpc('transfer_xaut_p2p', {
+                p_idempotency_key: idempotencyKey,
+                p_receiver_email: recipientEmail,
+                p_amount_xaut: amount,
+                p_xaut_price_usd: currentAirdropXautPrice || 2380.00,
+                p_exchange_rate: exchangeRate || 7.78
+            });
 
-            if (searchErr || !recipientProfile) {
-                alert(`⚠️ DESTINATARIO NO ENCONTRADO: El correo "${recipientEmail}" no está registrado como socio inmobiliario en Supabase.`);
+            if (rpcErr || !txResult) {
+                alert(`⚠️ TRANSFERENCIA RECHAZADA POR EL SERVIDOR:\n${(rpcErr && rpcErr.message) || 'No se recibió confirmación del servidor.'}`);
                 return;
             }
 
-            // B. Actualizar balance de emisor en Supabase
-            const newSenderBalance = loggedInB2bClient.usdtBalance - amount;
-            const { error: senderErr } = await supabaseClient
-                .from('profiles')
-                .update({ usdt_balance: newSenderBalance })
-                .eq('id', loggedInB2bClient.id);
+            loggedInB2bClient.usdtBalance = parseFloat(txResult.new_balance_xaut ?? (loggedInB2bClient.usdtBalance - amount));
+            localStorage.setItem('valorgt_active_b2b_client', JSON.stringify(loggedInB2bClient));
 
-            if (senderErr) {
-                alert(`⚠️ FALLO DE TRANSACCIÓN: No se pudo debitar de tu saldo. ${senderErr.message}`);
-                return;
-            }
-
-            // C. Actualizar balance de receptor en Supabase
-            const newReceiverBalance = parseFloat(recipientProfile.usdt_balance) + amount;
-            const { error: receiverErr } = await supabaseClient
-                .from('profiles')
-                .update({ usdt_balance: newReceiverBalance })
-                .eq('id', recipientProfile.id);
-
-            if (receiverErr) {
-                console.error("Error al acreditar fondos al destinatario en Supabase:", receiverErr);
-                // Si falla, intentamos devolver fondos al emisor
-                await supabaseClient.from('profiles').update({ usdt_balance: loggedInB2bClient.usdtBalance }).eq('id', loggedInB2bClient.id);
-                alert("⚠️ FALLO DE TRANSACCIÓN: El servidor receptor rechazó el depósito. Operación revertida.");
-                return;
-            }
-
-            // D. Registrar la transferencia en la tabla de transacciones de Supabase
-            await supabaseClient.from('transactions').insert([
-                {
-                    sender_email: loggedInB2bClient.email,
-                    receiver_email: recipientEmail,
-                    amount: amount,
-                    tx_hash: txHash,
-                    xaut_price: currentAirdropXautPrice || 2380.00,
-                    exchange_rate: exchangeRate || 7.78
-                }
-            ]);
-
-            // Actualizar estado local del emisor
-            loggedInB2bClient.usdtBalance = newSenderBalance;
-
-            // Actualizar destinatario local si coincide que está cargado en la demo
-            const localRec = b2bClients.find(c => c.email.toLowerCase() === recipientEmail);
-            if (localRec) {
-                localRec.usdtBalance = newReceiverBalance;
-            }
-
-            // Registrar log administrativo
             if (typeof appendAdminLog === 'function') {
-                appendAdminLog("SECURITY", `ledger_node: Transferencia exitosa de ${amount.toFixed(4)} XAUt (Oro Digital) de ${loggedInB2bClient.name} a ${recipientProfile.name} (${recipientEmail}) en Supabase.`, false);
+                appendAdminLog("SECURITY", `ledger_node: Transferencia P2P confirmada en servidor (${txResult.reference}) de ${amount.toFixed(6)} XAUt hacia ${recipientEmail}.`, false);
             }
-
         } catch (err) {
-            console.error("Fallo de red en transferencia Supabase:", err);
-            alert("⚠️ FALLO DE RED: No se pudo conectar con el Ledger de Oro Digital.");
+            console.error("Fallo de red en transferencia P2P Supabase:", err);
+            alert("⚠️ FALLO DE RED: No se pudo confirmar la transferencia en el servidor. Tu saldo NO fue modificado.");
             return;
         }
     } else {
-        // Fallback: Realizar la transferencia local en memoria
+        alert("⚠️ Las transferencias XAUt requieren conexión activa con el servidor seguro de ValorGT.");
+        return;
+    }
+
+    if (false) {
         const recipient = b2bClients.find(c => c.email.toLowerCase() === recipientEmail);
         if (!recipient && recipientEmail !== 'agente@valorgt.com') {
             alert(`⚠️ DESTINATARIO NO ENCONTRADO: El correo "${recipientEmail}" no está registrado como socio inmobiliario en la plataforma.`);
@@ -11133,43 +11049,31 @@ async function executeAdminGoldAirdrop() {
 
             if (remoteProfiles && remoteProfiles.length > 0) {
                 const userIds = remoteProfiles.map(p => p.id);
+                const idempotencyKey = `ADM-${isDebit ? 'DEB' : 'CRD'}-${Date.now().toString(36).toUpperCase()}`;
+                const auditReason = isDebit
+                    ? `Extracción administrativa ($${individualUSD.toFixed(2)} USD / ${individualXAUt.toFixed(6)} XAUt)`
+                    : (isSingle
+                        ? `Acreditación administrativa individual ($${individualUSD.toFixed(2)} USD / ${individualXAUt.toFixed(6)} XAUt)`
+                        : `Dispersión administrativa mensual ($${individualUSD.toFixed(2)} USD / ${individualXAUt.toFixed(6)} XAUt)`);
 
-                if (isDebit) {
-                    // Ejecutar RPC seguro de Extracción (Débito)
-                    const { error: rpcErr } = await supabaseClient.rpc('extraer_oro', {
-                        p_usuario_ids: userIds,
-                        p_monto_usd_por_usuario: individualUSD,
-                        p_monto_xaut_por_usuario: individualXAUt,
-                        p_precio_pivote: xautPrice
-                    });
+                const { data: adjRes, error: rpcErr } = await supabaseClient.rpc('admin_adjust_xaut_wallet', {
+                    p_idempotency_key: idempotencyKey,
+                    p_operation: isDebit ? 'debit' : 'credit',
+                    p_usuario_ids: userIds,
+                    p_monto_xaut: individualXAUt,
+                    p_precio_pivote: xautPrice,
+                    p_reason: auditReason,
+                    p_asset_mode: 'credito_interno'
+                });
 
-                    if (rpcErr) {
-                        console.error("Error al ejecutar el RPC de Extracción en Supabase:", rpcErr);
-                        alert(`⚠️ FALLO EN BASE DE DATOS: La extracción falló. Detalles: ${rpcErr.message}`);
-                        return;
-                    }
+                if (rpcErr || !adjRes) {
+                    console.error("Error al ejecutar ajuste administrativo XAUt en Supabase:", rpcErr);
+                    alert(`⚠️ FALLO EN SERVIDOR: La operación administrativa fue rechazada. Detalles: ${(rpcErr && rpcErr.message) || 'sin confirmación'}`);
+                    return;
+                }
 
-                    if (typeof appendAdminLog === 'function') {
-                        appendAdminLog("SECURITY", `ledger_node: Extracción de ${individualXAUt.toFixed(6)} XAUt ($${individualUSD.toFixed(2)} USD) procesada mediante RPC seguro para ${remoteProfiles.length} perfiles.`, false);
-                    }
-                } else {
-                    // Ejecutar RPC seguro de Distribución (Crédito)
-                    const { error: rpcErr } = await supabaseClient.rpc('distribuir_airdrop_oro', {
-                        p_usuario_ids: userIds,
-                        p_monto_usd_por_usuario: individualUSD,
-                        p_monto_xaut_por_usuario: individualXAUt,
-                        p_precio_pivote: xautPrice
-                    });
-
-                    if (rpcErr) {
-                        console.error("Error al ejecutar el RPC de Airdrop en Supabase:", rpcErr);
-                        alert(`⚠️ FALLO EN BASE DE DATOS: El airdrop falló. Detalles: ${rpcErr.message}`);
-                        return;
-                    }
-
-                    if (typeof appendAdminLog === 'function') {
-                        appendAdminLog("SECURITY", `ledger_node: Airdrop registrado en Supabase para ${remoteProfiles.length} perfiles.`, false);
-                    }
+                if (typeof appendAdminLog === 'function') {
+                    appendAdminLog("SECURITY", `ledger_node: ${isDebit ? 'Extracción' : 'Acreditación'} administrativa (${idempotencyKey}) procesada para ${adjRes.processed} perfiles.`, false);
                 }
 
                 // Actualizar balances de memoria local
@@ -12440,247 +12344,143 @@ async function executeB2bWithdrawal(event) {
 
     if (!confirm(confirmMessage)) return;
 
-    // Deducción local de balance
-    loggedInB2bClient.usdtBalance -= amount;
+    if (!isSupabaseActive || !supabaseClient) {
+        alert("⚠️ Los retiros bancarios requieren conexión activa con el servidor seguro de ValorGT.");
+        return;
+    }
 
-    // Sincronizar en Supabase si está activo
-    if (isXautPriceFetched || isSupabaseActive) {
-        try {
-            // Invocar el RPC extraer_oro seguro para deducir saldo e insertar historial airdrop como canje
-            const { error } = await supabaseClient.rpc('extraer_oro', {
-                p_usuario_ids: [loggedInB2bClient.id],
-                p_monto_usd_por_usuario: amount * xautPrice,
-                p_monto_xaut_por_usuario: amount,
-                p_precio_pivote: xautPrice
-            });
-            if (error) {
-                console.error("Error al procesar retiro en Supabase:", error);
-            } else {
-                if (typeof appendAdminLog === 'function') {
-                    appendAdminLog("SECURITY", `withdrawal_node: Solicitud de retiro de ${amount.toFixed(6)} XAUt procesada mediante RPC seguro para ${loggedInB2bClient.name}.`, false);
-                }
-            }
-        } catch (err) {
-            console.error("Fallo de red al registrar retiro en Supabase:", err);
+    const idempotencyKey = 'WTH-' + Date.now().toString(36).toUpperCase() + '-' + Math.floor(100000 + Math.random() * 900000);
+    let savedWithdrawal = null;
+    try {
+        const { data: wthRow, error: wthErr } = await supabaseClient.rpc('request_xaut_withdrawal', {
+            p_idempotency_key: idempotencyKey,
+            p_amount_xaut: amount,
+            p_bank_name: bank,
+            p_account_number: account,
+            p_account_type: type,
+            p_xaut_price_usd: xautPrice,
+            p_exchange_rate: exchangeRate || 7.78
+        });
+
+        if (wthErr || !wthRow || !wthRow.id) {
+            alert(`⚠️ RETIRO RECHAZADO POR EL SERVIDOR:\n${(wthErr && wthErr.message) || 'No se pudo confirmar la solicitud de retiro.'}`);
+            return;
         }
+        savedWithdrawal = wthRow;
+    } catch (err) {
+        console.error("Fallo de red al registrar retiro en Supabase:", err);
+        alert("⚠️ FALLO DE RED: No se pudo registrar tu solicitud de retiro en el servidor. Tu saldo NO fue descontado.");
+        return;
     }
 
-    // Registrar solicitud contable
-    const refCode = "WTH-" + Math.floor(100000 + Math.random() * 900000);
-    const dateStr = new Date().toISOString().slice(0, 10) + " " + new Date().toTimeString().slice(0, 5);
-    const maskedAccount = "••••" + account.slice(-4);
-
-    const newWithdrawal = {
-        ref: refCode,
-        date: dateStr,
-        bank: bank,
-        account: maskedAccount,
-        amountXAUt: amount,
-        feeGTQ: feeGTQ,
-        netGTQ: netGTQ,
-        xautPrice: xautPrice,
-        status: 'Pendiente'
-    };
-
-    b2bWithdrawals.unshift(newWithdrawal);
-
-    // Guardar historial de retiros local persistente para el usuario
-    if (loggedInB2bClient && loggedInB2bClient.email) {
-        const emailLower = loggedInB2bClient.email.toLowerCase();
-        localStorage.setItem(`valorgt_withdrawals_${emailLower}`, JSON.stringify(b2bWithdrawals));
-        localStorage.removeItem(`valorgt_withdrawals_cleared_${emailLower}`);
+    try {
+        const { data: summary } = await supabaseClient.rpc('get_my_xaut_wallet_summary');
+        if (summary && typeof summary.balance_xaut !== 'undefined') {
+            loggedInB2bClient.usdtBalance = parseFloat(summary.balance_xaut);
+        } else {
+            loggedInB2bClient.usdtBalance = Math.max(0, loggedInB2bClient.usdtBalance - amount);
+        }
+    } catch (_) {
+        loggedInB2bClient.usdtBalance = Math.max(0, loggedInB2bClient.usdtBalance - amount);
     }
+    localStorage.setItem('valorgt_active_b2b_client', JSON.stringify(loggedInB2bClient));
 
-    // Registrar en logs del administrador
     if (typeof appendAdminLog === 'function') {
-        appendAdminLog("SAAS", `withdrawal_node: Solicitud bancaria registrada para ${loggedInB2bClient.name} (${loggedInB2bClient.company}) - Banco: ${bank} - Neto: Q${netGTQ.toFixed(2)}.`, false);
+        appendAdminLog("SAAS", `withdrawal_node: Solicitud bancaria ${savedWithdrawal.id} confirmada en servidor para ${loggedInB2bClient.name} - Banco: ${bank} - Neto: Q${Number(savedWithdrawal.net_gtq).toFixed(2)}.`, false);
     }
 
-    // Limpiar formulario
     document.getElementById('b2b-withdrawal-form').reset();
     updateWithdrawalCalculations();
-
-    // Refrescar UI, Cartera y Tablas
     updateSaasMetricsHUD();
     renderB2bWithdrawalsTable();
-    syncB2bClientsFromSupabase(); // Refrescar en admin
 
-    alert(`✅ SOLICITUD DE RETIRO REGISTRADA CON ÉXITO\n\n` +
-        `Referencia: #${refCode}\n` +
-        `Hemos debitado ${amount.toFixed(4)} XAUt de tu balance. La solicitud ha sido transmitida al panel de administración para su transferencia bancaria de Q${netGTQ.toFixed(2)}.`);
+    alert(`✅ SOLICITUD DE RETIRO CONFIRMADA EN SERVIDOR\n\n` +
+        `Referencia: #${savedWithdrawal.id}\n` +
+        `Monto reservado: ${Number(savedWithdrawal.amount_xaut).toFixed(6)} XAUt (crédito contable interno)\n` +
+        `Neto a transferir: Q${Number(savedWithdrawal.net_gtq).toFixed(2)}\n` +
+        `Estado: PENDIENTE DE VALIDACIÓN Y PAGO ADMINISTRATIVO.`);
 }
 
 /**
- * Renderiza la tabla de historial de solicitudes de retiro
+ * Renderiza la tabla de historial de solicitudes de retiro y movimientos del libro mayor inmutable
  */
 async function fetchB2bTransactionsHistory() {
     if (!loggedInB2bClient) return [];
 
-    // Asegurar que el precio de XAUT esté actualizado en vivo antes de calcular los equivalentes netos
     await fetchXautPriceForAirdrop();
 
     let list = [];
-    const emailLower = loggedInB2bClient.email.toLowerCase();
+    const conversion = activeCurrency === 'GTQ' ? exchangeRate : 1;
 
-    // 1. Cargar retiros locales desde localStorage
-    const localWithdrawalsKey = `valorgt_withdrawals_${emailLower}`;
-    const localWithdrawals = JSON.parse(localStorage.getItem(localWithdrawalsKey)) || [];
-
-    localWithdrawals.forEach(w => {
-        list.push({
-            ref: w.ref,
-            date: w.date,
-            type: 'withdrawal',
-            bank: w.bank,
-            account: `Cuenta ${w.account}`,
-            amountXAUt: -Math.abs(w.amountXAUt),
-            feeGTQ: w.feeGTQ,
-            netGTQ: w.netGTQ,
-            xautPrice: w.xautPrice || (w.amountXAUt ? Math.abs((w.netGTQ / 0.96) / (w.amountXAUt * exchangeRate)) : 2380.00),
-            status: w.status
-        });
-    });
-
-    if (isSupabaseActive) {
+    if (isSupabaseActive && supabaseClient) {
         try {
-            // 2. Cargar ingresos (airdrops) desde historial_oro de Supabase
-            const { data: remoteHistory, error: histErr } = await supabaseClient
-                .from('historial_oro')
+            const { data: remoteWithdrawals, error: wthErr } = await supabaseClient
+                .from('withdrawal_requests')
                 .select('*')
-                .eq('usuario_id', loggedInB2bClient.id);
+                .eq('usuario_id', loggedInB2bClient.id)
+                .order('created_at', { ascending: false });
 
-            if (!histErr && remoteHistory) {
-                remoteHistory.forEach(h => {
-                    const dateStr = new Date(h.fecha).toISOString().slice(0, 10) + " " + new Date(h.fecha).toTimeString().slice(0, 5);
-                    const conversion = activeCurrency === 'GTQ' ? exchangeRate : 1;
-                    const valConv = parseFloat(h.monto_usd) * conversion;
-
-                    if (h.tipo === 'airdrop_mensual') {
-                        list.push({
-                            ref: h.id.substring(0, 8).toUpperCase(),
-                            date: dateStr,
-                            type: 'airdrop',
-                            bank: 'Administración',
-                            account: 'Ingreso Directo / Airdrop',
-                            amountXAUt: parseFloat(h.monto_xaut),
-                            feeGTQ: 0,
-                            netGTQ: valConv,
-                            xautPrice: parseFloat(h.precio_pivote_xaut) || 2380.00,
-                            status: 'Aprobado'
-                        });
-                    }
-                });
-            }
-
-            // 3. Cargar transferencias P2P
-            // A. Enviadas
-            const { data: sentTxs, error: sentErr } = await supabaseClient
-                .from('transactions')
-                .select('*')
-                .eq('sender_email', emailLower);
-
-            if (!sentErr && sentTxs) {
-                sentTxs.forEach(t => {
-                    const dateStr = t.created_at
-                        ? (new Date(t.created_at).toISOString().slice(0, 10) + " " + new Date(t.created_at).toTimeString().slice(0, 5))
-                        : new Date().toISOString().slice(0, 10) + " 12:00";
-                    const price = parseFloat(t.xaut_price) || currentAirdropXautPrice || 2380.00;
-                    const rate = parseFloat(t.exchange_rate) || exchangeRate || 7.78;
-                    const conversion = activeCurrency === 'GTQ' ? rate : 1;
-                    const valConv = parseFloat(t.amount) * price * conversion;
-
+            if (!wthErr && Array.isArray(remoteWithdrawals)) {
+                remoteWithdrawals.forEach(w => {
+                    const dateStr = w.created_at ? new Date(w.created_at).toISOString().slice(0, 16).replace('T', ' ') : '';
+                    const st = (w.status || 'pendiente').toLowerCase();
+                    const stLabel = st === 'pagado' ? 'Aprobado' : (st === 'rechazado' ? 'Rechazado (Reembolsado)' : 'Pendiente');
                     list.push({
-                        ref: (t.tx_hash || '0x').substring(0, 10),
+                        ref: w.id,
                         date: dateStr,
-                        type: 'transfer_sent',
-                        bank: 'Transferencia',
-                        account: `Enviada a: ${t.receiver_email}`,
-                        amountXAUt: -parseFloat(t.amount),
-                        feeGTQ: 0,
-                        netGTQ: valConv,
-                        xautPrice: price,
-                        status: 'Aprobado'
+                        type: 'withdrawal',
+                        bank: w.bank_name,
+                        account: `${w.account_type} ${w.account_number_masked}`,
+                        amountXAUt: -Math.abs(parseFloat(w.amount_xaut || 0)),
+                        feeGTQ: parseFloat(w.fee_gtq || 0),
+                        netGTQ: activeCurrency === 'GTQ' ? parseFloat(w.net_gtq || 0) : parseFloat(w.net_gtq || 0) / (parseFloat(w.exchange_rate) || 7.78),
+                        xautPrice: parseFloat(w.xaut_price_usd || 2380),
+                        status: stLabel
                     });
                 });
             }
 
-            // B. Recibidas
-            const { data: recvTxs, error: recvErr } = await supabaseClient
-                .from('transactions')
+            const { data: remoteHistory, error: histErr } = await supabaseClient
+                .from('historial_oro')
                 .select('*')
-                .eq('receiver_email', emailLower);
+                .eq('usuario_id', loggedInB2bClient.id)
+                .order('fecha', { ascending: false });
 
-            if (!recvErr && recvTxs) {
-                recvTxs.forEach(t => {
-                    const dateStr = t.created_at
-                        ? (new Date(t.created_at).toISOString().slice(0, 10) + " " + new Date(t.created_at).toTimeString().slice(0, 5))
-                        : new Date().toISOString().slice(0, 10) + " 12:00";
-                    const price = parseFloat(t.xaut_price) || currentAirdropXautPrice || 2380.00;
-                    const rate = parseFloat(t.exchange_rate) || exchangeRate || 7.78;
-                    const conversion = activeCurrency === 'GTQ' ? rate : 1;
-                    const valConv = parseFloat(t.amount) * price * conversion;
+            if (!histErr && Array.isArray(remoteHistory)) {
+                remoteHistory.forEach(h => {
+                    const mv = (h.movement_type || h.tipo || '').toLowerCase();
+                    if (mv === 'retiro_solicitado') return;
+                    const dateStr = h.fecha ? new Date(h.fecha).toISOString().slice(0, 16).replace('T', ' ') : '';
+                    const signedAmt = (h.delta_xaut !== null && typeof h.delta_xaut !== 'undefined')
+                        ? parseFloat(h.delta_xaut)
+                        : (h.tipo === 'canje' ? -Math.abs(parseFloat(h.monto_xaut || 0)) : Math.abs(parseFloat(h.monto_xaut || 0)));
+                    const valConv = parseFloat(h.monto_usd || 0) * conversion;
+
+                    let uiType = signedAmt >= 0 ? 'airdrop' : 'withdrawal';
+                    let detail = h.reason || 'Movimiento de crédito interno XAUt';
+                    if (mv === 'transferencia_enviada') uiType = 'transfer_sent';
+                    else if (mv === 'transferencia_recibida') uiType = 'transfer_recv';
 
                     list.push({
-                        ref: (t.tx_hash || '0x').substring(0, 10),
+                        ref: h.reference_code || String(h.id || '').substring(0, 8).toUpperCase(),
                         date: dateStr,
-                        type: 'transfer_recv',
-                        bank: 'Transferencia',
-                        account: `Recibida de: ${t.sender_email}`,
-                        amountXAUt: parseFloat(t.amount),
+                        type: uiType,
+                        bank: h.asset_mode === 'oro_custodiado' ? 'Oro Custodiado' : 'Crédito Interno XAUt',
+                        account: detail,
+                        amountXAUt: signedAmt,
                         feeGTQ: 0,
                         netGTQ: valConv,
-                        xautPrice: price,
+                        xautPrice: parseFloat(h.precio_pivote_xaut || 2380),
                         status: 'Aprobado'
                     });
                 });
             }
         } catch (err) {
-            console.error("Error al consultar historial transaccional de Supabase:", err);
+            console.error("Error al consultar libro mayor XAUt en Supabase:", err);
         }
-    } else {
-        // Fallback local en memoria
-        const localTransfersKey = `valorgt_transfers_${emailLower}`;
-        const localTransfers = JSON.parse(localStorage.getItem(localTransfersKey)) || [];
-        localTransfers.forEach(t => {
-            const price = t.xautPrice || 2380.00;
-            const rate = t.exchangeRate || exchangeRate || 7.78;
-            const conversion = activeCurrency === 'GTQ' ? rate : 1;
-            const valConv = Math.abs(t.amountXAUt) * price * conversion;
-
-            list.push({
-                ref: t.ref,
-                date: t.date,
-                type: t.type,
-                bank: 'Transferencia',
-                account: t.detail,
-                amountXAUt: t.amountXAUt,
-                feeGTQ: 0,
-                netGTQ: valConv,
-                xautPrice: price,
-                status: 'Aprobado'
-            });
-        });
-
-        const localAirdropsKey = `valorgt_airdrops_${emailLower}`;
-        const localAirdrops = JSON.parse(localStorage.getItem(localAirdropsKey)) || [];
-        localAirdrops.forEach(a => {
-            list.push({
-                ref: a.ref,
-                date: a.date,
-                type: 'airdrop',
-                bank: 'Administración',
-                account: 'Ingreso Directo / Airdrop',
-                amountXAUt: a.amountXAUt,
-                feeGTQ: 0,
-                netGTQ: a.amountGTQ,
-                xautPrice: a.xautPrice || 2380.00,
-                status: 'Aprobado'
-            });
-        });
     }
 
-    // Ordenar de más reciente a más antiguo
-    list.sort((a, b) => b.date.localeCompare(a.date));
+    list.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
     return list;
 }
 
@@ -12773,59 +12573,7 @@ async function renderB2bWithdrawalsTable() {
 }
 
 async function clearLocalGoldHistory() {
-    if (!loggedInB2bClient) return;
-    if (confirm("¿Estás seguro de que deseas limpiar el historial de movimientos de esta cuenta? Esto borrará el historial local y los registros en la base de datos de pruebas.")) {
-        try {
-            const emailLower = loggedInB2bClient.email.toLowerCase();
-
-            // 1. Limpiar arrays en memoria y localStorage
-            b2bWithdrawals = [];
-            localStorage.removeItem(`valorgt_withdrawals_${emailLower}`);
-            localStorage.removeItem(`valorgt_transfers_${emailLower}`);
-            localStorage.removeItem(`valorgt_airdrops_${emailLower}`);
-            localStorage.setItem(`valorgt_withdrawals_cleared_${emailLower}`, 'true');
-
-            // 2. Limpiar registros en Supabase si está activo
-            if (isSupabaseActive && supabaseClient) {
-                // Borrar transferencias de Supabase
-                const { error: txErr } = await supabaseClient
-                    .from('transactions')
-                    .delete()
-                    .or(`sender_email.eq.${emailLower},receiver_email.eq.${emailLower}`);
-
-                if (txErr) {
-                    console.error("Supabase: Error al borrar transacciones:", txErr);
-                    throw new Error("No se pudieron borrar las transacciones de Supabase: " + txErr.message);
-                }
-
-                // Borrar historial de oro (airdrops / canjes)
-                const { error: goldErr } = await supabaseClient
-                    .from('historial_oro')
-                    .delete()
-                    .eq('usuario_id', loggedInB2bClient.id);
-
-                if (goldErr) {
-                    console.error("Supabase: Error al borrar historial_oro:", goldErr);
-                    throw new Error("No se pudo borrar el historial de oro de Supabase: " + goldErr.message);
-                }
-            }
-
-            // 3. Renderizar y actualizar interfaz de inmediato
-            await renderB2bWithdrawalsTable();
-            if (typeof updateSaasMetricsHUD === 'function') {
-                updateSaasMetricsHUD();
-            }
-
-            if (typeof appendAdminLog === 'function') {
-                appendAdminLog("SAAS", `ledger_node: Historial de movimientos y base de datos local limpiados para ${loggedInB2bClient.name}.`, false);
-            }
-
-            alert("✅ Historial de movimientos limpiado exitosamente.");
-        } catch (err) {
-            console.error("Error al limpiar historial de movimientos:", err);
-            alert("❌ Error al limpiar el historial: " + err.message);
-        }
-    }
+    alert("🔒 AUDITORÍA CONTABLE: El historial del libro mayor XAUt en ValorGT es inmutable por seguridad y no puede eliminarse.");
 }
 
 /**
