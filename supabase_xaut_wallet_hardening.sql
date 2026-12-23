@@ -154,6 +154,8 @@ CREATE TABLE IF NOT EXISTS public.wallet_market_rates (
     exchange_rate_gtq numeric(10, 4) NOT NULL CHECK (exchange_rate_gtq >= 5.0 AND exchange_rate_gtq <= 15.0),
     is_active boolean NOT NULL DEFAULT true,
     is_live_verified boolean NOT NULL DEFAULT false,
+    real_withdrawals_enabled boolean NOT NULL DEFAULT false,
+    real_withdrawals_disabled_reason text NOT NULL DEFAULT 'Retiros reales deshabilitados hasta verificar la conciliacion del respaldo y las reservas disponibles.',
     max_age_seconds integer NOT NULL DEFAULT 900 CHECK (max_age_seconds BETWEEN 60 AND 86400),
     fetched_at timestamptz,
     expires_at timestamptz,
@@ -167,6 +169,8 @@ CREATE TABLE IF NOT EXISTS public.wallet_market_rates (
 
 ALTER TABLE public.wallet_market_rates
     ADD COLUMN IF NOT EXISTS is_live_verified boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS real_withdrawals_enabled boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS real_withdrawals_disabled_reason text NOT NULL DEFAULT 'Retiros reales deshabilitados hasta verificar la conciliacion del respaldo y las reservas disponibles.',
     ADD COLUMN IF NOT EXISTS max_age_seconds integer NOT NULL DEFAULT 900,
     ADD COLUMN IF NOT EXISTS fetched_at timestamptz,
     ADD COLUMN IF NOT EXISTS expires_at timestamptz,
@@ -182,10 +186,21 @@ BEGIN
     END IF;
 END $$;
 
--- Los valores iniciales sembrados NO son una cotización verificada en vivo (is_live_verified = false)
-INSERT INTO public.wallet_market_rates (id, xaut_price_usd, exchange_rate_gtq, is_active, is_live_verified, source, last_error, updated_at)
-VALUES ('xaut_gtq', 2650.00, 7.7800, true, false, 'valor_gt_server_oracle', 'Cotizacion inicial sin verificacion en vivo', now())
+-- Los valores iniciales sembrados NO son una cotización verificada en vivo y mantienen retiros reales deshabilitados
+INSERT INTO public.wallet_market_rates (id, xaut_price_usd, exchange_rate_gtq, is_active, is_live_verified, real_withdrawals_enabled, source, last_error, updated_at)
+VALUES ('xaut_gtq', 2650.00, 7.7800, true, false, false, 'valor_gt_server_oracle', 'Cotizacion inicial sin verificacion en vivo', now())
 ON CONFLICT (id) DO NOTHING;
+
+CREATE OR REPLACE FUNCTION public.count_distinct_rate_sources(p_sources text)
+RETURNS integer
+LANGUAGE sql
+IMMUTABLE
+SET search_path = public
+AS $$
+    SELECT count(DISTINCT lower(trim(tok)))::integer
+      FROM unnest(string_to_array(coalesce(p_sources, ''), '+')) AS tok
+     WHERE trim(tok) <> '';
+$$;
 
 CREATE OR REPLACE FUNCTION public.derive_primary_xaut_asset_mode(
     p_credito numeric,
@@ -728,7 +743,7 @@ $$;
 REVOKE ALL ON FUNCTION public.admin_adjust_xaut_wallet(text, text, uuid[], numeric, numeric, text, text) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.admin_adjust_xaut_wallet(text, text, uuid[], numeric, numeric, text, text) TO authenticated;
 
--- 8. ORÁCULO VERIFICADO EN SERVIDOR + BLOQUEO POR COTIZACIÓN VENCIDA + P2P/RETIROS SEGREGADOS
+-- 8. ORÁCULO VERIFICADO EN SERVIDOR (QUORUM >= 2 FUENTES INDEPENDIENTES) + FALLA CERRADA + RETENCIÓN DE RETIROS REALES
 CREATE OR REPLACE FUNCTION public.get_xaut_market_rate_status()
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -740,7 +755,10 @@ DECLARE
     v_rate public.wallet_market_rates;
     v_now timestamptz := now();
     v_age_seconds integer;
+    v_xaut_sources integer := 0;
+    v_fx_sources integer := 0;
     v_is_fresh boolean := false;
+    v_withdrawals_allowed boolean := false;
     v_reason text := NULL;
 BEGIN
     SELECT * INTO v_rate
@@ -751,10 +769,14 @@ BEGIN
         RETURN jsonb_build_object(
             'available', false,
             'is_fresh', false,
+            'real_withdrawals_enabled', false,
             'withdrawals_allowed', false,
             'block_reason', 'No existe cotizacion oficial configurada en el servidor.'
         );
     END IF;
+
+    v_xaut_sources := public.count_distinct_rate_sources(v_rate.xaut_source);
+    v_fx_sources := public.count_distinct_rate_sources(v_rate.fx_source);
 
     IF v_rate.fetched_at IS NOT NULL THEN
         v_age_seconds := greatest(0, floor(extract(epoch FROM (v_now - v_rate.fetched_at)))::integer);
@@ -763,7 +785,9 @@ BEGIN
     IF v_rate.is_active IS NOT TRUE THEN
         v_reason := 'Cotizacion oficial desactivada por administracion.';
     ELSIF v_rate.is_live_verified IS NOT TRUE OR v_rate.fetched_at IS NULL OR v_rate.expires_at IS NULL THEN
-        v_reason := 'Los valores iniciales no son una cotizacion en vivo verificada.';
+        v_reason := coalesce(nullif(trim(v_rate.last_error), ''), 'La cotizacion no esta verificada en vivo por el oraculo.');
+    ELSIF v_xaut_sources < 2 OR v_fx_sources < 2 THEN
+        v_reason := 'Quorum insuficiente: se requieren al menos 2 fuentes independientes concordantes para XAUt/USD y USD/GTQ.';
     ELSIF v_rate.expires_at <= v_now OR (v_now - v_rate.fetched_at) > make_interval(secs => v_rate.max_age_seconds) THEN
         v_reason := 'La cotizacion oficial de XAUt/GTQ esta vencida; sincroniza desde fuentes verificadas.';
     ELSIF coalesce(v_rate.xaut_price_usd, 0) <= 0 OR coalesce(v_rate.exchange_rate_gtq, 0) <= 0 THEN
@@ -772,10 +796,20 @@ BEGIN
         v_is_fresh := true;
     END IF;
 
+    IF v_is_fresh THEN
+        IF v_rate.real_withdrawals_enabled IS TRUE THEN
+            v_withdrawals_allowed := true;
+        ELSE
+            v_withdrawals_allowed := false;
+            v_reason := coalesce(nullif(trim(v_rate.real_withdrawals_disabled_reason), ''), 'Retiros reales deshabilitados hasta verificar la conciliacion del respaldo y las reservas disponibles.');
+        END IF;
+    END IF;
+
     RETURN jsonb_build_object(
         'available', true,
         'is_fresh', v_is_fresh,
-        'withdrawals_allowed', v_is_fresh,
+        'real_withdrawals_enabled', coalesce(v_rate.real_withdrawals_enabled, false),
+        'withdrawals_allowed', v_withdrawals_allowed,
         'xaut_price_usd', v_rate.xaut_price_usd,
         'exchange_rate_gtq', v_rate.exchange_rate_gtq,
         'is_active', v_rate.is_active,
@@ -783,6 +817,8 @@ BEGIN
         'source', v_rate.source,
         'xaut_source', v_rate.xaut_source,
         'fx_source', v_rate.fx_source,
+        'xaut_source_count', v_xaut_sources,
+        'fx_source_count', v_fx_sources,
         'fetched_at', v_rate.fetched_at,
         'expires_at', v_rate.expires_at,
         'max_age_seconds', v_rate.max_age_seconds,
@@ -811,6 +847,8 @@ AS $$
 DECLARE
     v_now timestamptz := now();
     v_ttl integer := greatest(60, least(coalesce(p_max_age_seconds, 900), 3600));
+    v_xaut_cnt integer := public.count_distinct_rate_sources(p_xaut_source);
+    v_fx_cnt integer := public.count_distinct_rate_sources(p_fx_source);
     v_row public.wallet_market_rates;
 BEGIN
     IF current_user NOT IN ('postgres', 'service_role', 'supabase_admin') OR (SELECT auth.uid()) IS NOT NULL THEN
@@ -825,16 +863,21 @@ BEGIN
         RAISE EXCEPTION 'Tipo de cambio USD/GTQ fuera de rango verificado (%).', p_exchange_rate_gtq;
     END IF;
 
-    IF coalesce(trim(p_xaut_source), '') = '' OR coalesce(trim(p_fx_source), '') = '' THEN
-        RAISE EXCEPTION 'Se requieren identificadores de fuente verificada para XAUt y USD/GTQ.';
+    IF v_xaut_cnt < 2 THEN
+        RAISE EXCEPTION 'Quorum insuficiente para XAUt/USD (% fuentes): se requieren al menos 2 fuentes independientes verificadas.', v_xaut_cnt;
+    END IF;
+
+    IF v_fx_cnt < 2 THEN
+        RAISE EXCEPTION 'Quorum insuficiente para USD/GTQ (% fuentes): se requieren al menos 2 fuentes independientes verificadas.', v_fx_cnt;
     END IF;
 
     INSERT INTO public.wallet_market_rates (
         id, xaut_price_usd, exchange_rate_gtq, is_active, is_live_verified,
-        max_age_seconds, fetched_at, expires_at, source, xaut_source, fx_source, last_error, updated_at, updated_by
+        real_withdrawals_enabled, max_age_seconds, fetched_at, expires_at,
+        source, xaut_source, fx_source, last_error, updated_at, updated_by
     ) VALUES (
         'xaut_gtq', round(p_xaut_price_usd, 2), round(p_exchange_rate_gtq, 4), true, true,
-        v_ttl, v_now, v_now + make_interval(secs => v_ttl), 'verified_edge_oracle',
+        false, v_ttl, v_now, v_now + make_interval(secs => v_ttl), 'verified_edge_oracle',
         trim(p_xaut_source), trim(p_fx_source), NULL, v_now, NULL
     )
     ON CONFLICT (id)
@@ -873,7 +916,9 @@ BEGIN
     END IF;
 
     UPDATE public.wallet_market_rates
-       SET last_error = left(coalesce(nullif(trim(p_error), ''), 'Error al sincronizar cotizaciones verificadas'), 400),
+       SET is_live_verified = false,
+           expires_at = now(),
+           last_error = left(coalesce(nullif(trim(p_error), ''), 'Error al sincronizar cotizaciones verificadas (quorum/concordancia)'), 400),
            updated_at = now()
      WHERE id = 'xaut_gtq';
 END;
@@ -881,6 +926,40 @@ $$;
 
 REVOKE ALL ON FUNCTION public.record_xaut_market_rate_sync_error(text) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.record_xaut_market_rate_sync_error(text) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.set_real_withdrawals_enabled(
+    p_enabled boolean,
+    p_reason text DEFAULT NULL
+)
+RETURNS public.wallet_market_rates
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_row public.wallet_market_rates;
+BEGIN
+    IF NOT public.is_valorgt_admin() THEN
+        RAISE EXCEPTION 'Acceso denegado: solo un administrador autorizado puede habilitar o deshabilitar retiros reales.';
+    END IF;
+
+    UPDATE public.wallet_market_rates
+       SET real_withdrawals_enabled = coalesce(p_enabled, false),
+           real_withdrawals_disabled_reason = CASE
+               WHEN coalesce(p_enabled, false) THEN 'Retiros reales habilitados por administracion tras conciliacion de reservas.'
+               ELSE coalesce(nullif(trim(p_reason), ''), 'Retiros reales deshabilitados hasta verificar la conciliacion del respaldo y las reservas disponibles.')
+           END,
+           updated_at = now(),
+           updated_by = (SELECT auth.uid())
+     WHERE id = 'xaut_gtq'
+     RETURNING * INTO v_row;
+
+    RETURN v_row;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.set_real_withdrawals_enabled(boolean, text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.set_real_withdrawals_enabled(boolean, text) TO authenticated;
 
 CREATE OR REPLACE FUNCTION public.set_official_xaut_market_rates(
     p_xaut_price_usd numeric,
@@ -1246,8 +1325,15 @@ BEGIN
       FROM public.wallet_market_rates
      WHERE id = 'xaut_gtq';
 
-    IF NOT FOUND
-       OR v_rate.is_active IS NOT TRUE
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Retiros bloqueados: no existe configuracion de cotizacion oficial en el servidor.';
+    END IF;
+
+    IF v_rate.real_withdrawals_enabled IS NOT TRUE THEN
+        RAISE EXCEPTION '%', coalesce(nullif(trim(v_rate.real_withdrawals_disabled_reason), ''), 'Retiros reales deshabilitados hasta verificar la conciliacion del respaldo y las reservas disponibles.');
+    END IF;
+
+    IF v_rate.is_active IS NOT TRUE
        OR v_rate.is_live_verified IS NOT TRUE
        OR v_rate.xaut_price_usd <= 0
        OR v_rate.exchange_rate_gtq <= 0
@@ -1255,8 +1341,10 @@ BEGIN
        OR v_rate.expires_at IS NULL
        OR v_rate.expires_at <= now()
        OR (now() - v_rate.fetched_at) > make_interval(secs => v_rate.max_age_seconds)
+       OR public.count_distinct_rate_sources(v_rate.xaut_source) < 2
+       OR public.count_distinct_rate_sources(v_rate.fx_source) < 2
     THEN
-        RAISE EXCEPTION 'Retiros bloqueados: la cotizacion oficial XAUt/GTQ esta vencida o no verificada en vivo desde fuentes del servidor.';
+        RAISE EXCEPTION 'Retiros bloqueados: la cotizacion oficial XAUt/GTQ esta vencida, sin quorum minimo (2 fuentes independientes) o no verificada en vivo.';
     END IF;
 
     SELECT * INTO v_row

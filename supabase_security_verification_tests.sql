@@ -275,7 +275,43 @@ BEGIN
     -- Simular tasa verificada vencida -> debe bloquear retiros
     EXECUTE 'RESET ROLE';
     PERFORM set_config('request.jwt.claims', '{}', true);
-    PERFORM public.record_verified_xaut_market_rates(3500.00, 7.65, 'coingecko+okx', 'open_er_api', 900);
+    PERFORM public.record_verified_xaut_market_rates(3500.00, 7.65, 'coingecko+okx', 'fxratesapi+floatrates', 900);
+
+    -- Verificar que real_withdrawals_enabled = false bloquea retiros incluso con tasa verificada vigente
+    EXECUTE 'SET LOCAL ROLE authenticated';
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_a.id::text, 'email', v_user_a.email, 'role', 'authenticated')::text, true);
+    BEGIN PERFORM public.request_xaut_withdrawal('REPRO-WTH-HOLD', 0.0500, 'BI', '2700012345', 'Monetaria'); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := true; END;
+    v_res := v_res || jsonb_build_object('wallet_real_withdrawals_hold_blocks_payout', v_ok);
+
+    BEGIN PERFORM public.set_real_withdrawals_enabled(true, 'hack'); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := true; END;
+    v_res := v_res || jsonb_build_object('wallet_non_admin_cannot_enable_withdrawals', v_ok);
+
+    -- Habilitar temporalmente retiros reales SOLO dentro de esta transacción revertida para probar quorum, discordancia y flujo de retiro
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_admin.id::text, 'email', v_admin.email, 'role', 'authenticated')::text, true);
+    PERFORM public.set_real_withdrawals_enabled(true, 'Prueba reproducible con rollback');
+
+    -- Quorum estricto (>= 2 fuentes independientes): rechazar 1 sola fuente XAUt, 1 duplicada o 1 sola fuente FX
+    EXECUTE 'RESET ROLE';
+    PERFORM set_config('request.jwt.claims', '{}', true);
+    BEGIN PERFORM public.record_verified_xaut_market_rates(3500.00, 7.65, 'coingecko', 'fxratesapi+floatrates', 900); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := (SQLERRM ILIKE '%Quorum insuficiente%'); END;
+    v_res := v_res || jsonb_build_object('wallet_oracle_db_rejects_single_xaut_source', v_ok);
+
+    BEGIN PERFORM public.record_verified_xaut_market_rates(3500.00, 7.65, 'coingecko+coingecko', 'fxratesapi+floatrates', 900); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := (SQLERRM ILIKE '%Quorum insuficiente%'); END;
+    v_res := v_res || jsonb_build_object('wallet_oracle_db_rejects_duplicate_xaut_source', v_ok);
+
+    BEGIN PERFORM public.record_verified_xaut_market_rates(3500.00, 7.65, 'coingecko+okx', 'fxratesapi', 900); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := (SQLERRM ILIKE '%Quorum insuficiente%'); END;
+    v_res := v_res || jsonb_build_object('wallet_oracle_db_rejects_single_fx_source', v_ok);
+
+    -- Escenario 1 fuente / cotizaciones discordantes: error del oráculo revoca is_live_verified al instante y bloquea retiros
+    PERFORM public.record_xaut_market_rate_sync_error('USD/GTQ (DISCORDANT_QUOTES): Cotizaciones discordantes');
+    EXECUTE 'SET LOCAL ROLE authenticated';
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_a.id::text, 'email', v_user_a.email, 'role', 'authenticated')::text, true);
+    BEGIN PERFORM public.request_xaut_withdrawal('REPRO-WTH-DISC', 0.0500, 'BI', '2700012345', 'Monetaria'); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := true; END;
+    v_res := v_res || jsonb_build_object('wallet_discordant_or_single_source_blocks_withdrawal', v_ok);
+
+    EXECUTE 'RESET ROLE';
+    PERFORM set_config('request.jwt.claims', '{}', true);
+    PERFORM public.record_verified_xaut_market_rates(3500.00, 7.65, 'coingecko+okx', 'fxratesapi+floatrates', 900);
     UPDATE public.wallet_market_rates SET fetched_at = now() - interval '20 minutes', expires_at = now() - interval '5 minutes' WHERE id = 'xaut_gtq';
 
     EXECUTE 'SET LOCAL ROLE authenticated';
@@ -283,10 +319,10 @@ BEGIN
     BEGIN PERFORM public.request_xaut_withdrawal('REPRO-WTH-EXP', 0.0500, 'BI', '2700012345', 'Monetaria'); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := true; END;
     v_res := v_res || jsonb_build_object('wallet_expired_rate_blocks_withdrawal', v_ok);
 
-    -- Activar cotización verificada vigente en servidor -> retiros operan solo con tasa del servidor
+    -- Activar cotización verificada vigente en servidor (quorum >= 2 fuentes) -> retiros operan solo con tasa del servidor
     EXECUTE 'RESET ROLE';
     PERFORM set_config('request.jwt.claims', '{}', true);
-    PERFORM public.record_verified_xaut_market_rates(3500.00, 7.65, 'coingecko+okx', 'open_er_api', 900);
+    PERFORM public.record_verified_xaut_market_rates(3500.00, 7.65, 'coingecko+okx', 'fxratesapi+floatrates', 900);
 
     EXECUTE 'SET LOCAL ROLE authenticated';
     PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_a.id::text, 'email', v_user_a.email, 'role', 'authenticated')::text, true);

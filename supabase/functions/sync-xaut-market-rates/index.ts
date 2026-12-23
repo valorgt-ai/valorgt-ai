@@ -1,4 +1,5 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
+import { consolidateSamples, type QuoteSample } from "./consolidate.ts";
 
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -7,10 +8,9 @@ const CORS_HEADERS: Record<string, string> = {
   "Content-Type": "application/json",
 };
 
-interface QuoteSample {
-  source: string;
-  value: number;
-}
+const XAUT_MAX_AGE_MS = 15 * 60 * 1000; // 15 min para cotizacion spot XAUt/USD
+const FX_MAX_AGE_MS = 36 * 60 * 60 * 1000; // 36 h para feeds FX diarios/intradia USD/GTQ
+const MAX_SPREAD_RATIO = 0.02; // 2% de tolerancia maxima entre fuentes independientes
 
 async function fetchJsonWithTimeout(url: string, timeoutMs = 6000): Promise<unknown> {
   const controller = new AbortController();
@@ -20,7 +20,7 @@ async function fetchJsonWithTimeout(url: string, timeoutMs = 6000): Promise<unkn
       method: "GET",
       headers: {
         "Accept": "application/json",
-        "User-Agent": "ValorGT-Verified-Rate-Oracle/1.0",
+        "User-Agent": "ValorGT-Verified-Rate-Oracle/2.0",
       },
       signal: controller.signal,
     });
@@ -39,13 +39,14 @@ async function fetchXautUsdQuotes(): Promise<{ samples: QuoteSample[]; errors: s
     (async () => {
       try {
         const data = (await fetchJsonWithTimeout(
-          "https://api.coingecko.com/api/v3/simple/price?ids=tether-gold&vs_currencies=usd",
-        )) as Record<string, { usd?: number }>;
+          "https://api.coingecko.com/api/v3/simple/price?ids=tether-gold&vs_currencies=usd&include_last_updated_at=true",
+        )) as Record<string, { usd?: number; last_updated_at?: number }>;
         const val = Number(data?.["tether-gold"]?.usd);
-        if (Number.isFinite(val) && val >= 500 && val <= 50000) {
-          return { source: "coingecko", value: val };
+        const obsMs = Number(data?.["tether-gold"]?.last_updated_at) * 1000;
+        if (Number.isFinite(val) && Number.isFinite(obsMs) && obsMs > 0) {
+          return { source: "coingecko", providerGroup: "coingecko", value: val, observedAtMs: obsMs };
         }
-        errors.push(`coingecko:out_of_range(${val})`);
+        errors.push(`coingecko:invalid(${val},${obsMs})`);
       } catch (err) {
         errors.push(`coingecko:${err instanceof Error ? err.message : String(err)}`);
       }
@@ -55,12 +56,13 @@ async function fetchXautUsdQuotes(): Promise<{ samples: QuoteSample[]; errors: s
       try {
         const data = (await fetchJsonWithTimeout(
           "https://www.okx.com/api/v5/market/ticker?instId=XAUT-USDT",
-        )) as { data?: Array<{ last?: string }> };
+        )) as { data?: Array<{ last?: string; ts?: string }> };
         const val = Number(data?.data?.[0]?.last);
-        if (Number.isFinite(val) && val >= 500 && val <= 50000) {
-          return { source: "okx", value: val };
+        const obsMs = Number(data?.data?.[0]?.ts);
+        if (Number.isFinite(val) && Number.isFinite(obsMs) && obsMs > 0) {
+          return { source: "okx", providerGroup: "okx", value: val, observedAtMs: obsMs };
         }
-        errors.push(`okx:out_of_range(${val})`);
+        errors.push(`okx:invalid(${val},${obsMs})`);
       } catch (err) {
         errors.push(`okx:${err instanceof Error ? err.message : String(err)}`);
       }
@@ -69,13 +71,31 @@ async function fetchXautUsdQuotes(): Promise<{ samples: QuoteSample[]; errors: s
     (async () => {
       try {
         const data = (await fetchJsonWithTimeout(
-          "https://api-pub.bitfinex.com/v2/ticker/tXAUT:USD",
-        )) as number[];
-        const val = Array.isArray(data) ? Number(data[6]) : NaN;
-        if (Number.isFinite(val) && val >= 500 && val <= 50000) {
-          return { source: "bitfinex", value: val };
+          "https://api.kucoin.com/api/v1/market/orderbook/level1?symbol=XAUT-USDT",
+        )) as { data?: { price?: string; time?: number } };
+        const val = Number(data?.data?.price);
+        const obsMs = Number(data?.data?.time);
+        if (Number.isFinite(val) && Number.isFinite(obsMs) && obsMs > 0) {
+          return { source: "kucoin", providerGroup: "kucoin", value: val, observedAtMs: obsMs };
         }
-        errors.push(`bitfinex:out_of_range(${val})`);
+        errors.push(`kucoin:invalid(${val},${obsMs})`);
+      } catch (err) {
+        errors.push(`kucoin:${err instanceof Error ? err.message : String(err)}`);
+      }
+      return null;
+    })(),
+    (async () => {
+      try {
+        const data = (await fetchJsonWithTimeout(
+          "https://api-pub.bitfinex.com/v2/trades/tXAUT:USD/hist?limit=1",
+        )) as Array<[number, number, number, number]>;
+        const trade = Array.isArray(data) ? data[0] : null;
+        const obsMs = Array.isArray(trade) ? Number(trade[1]) : NaN;
+        const val = Array.isArray(trade) ? Number(trade[3]) : NaN;
+        if (Number.isFinite(val) && Number.isFinite(obsMs) && obsMs > 0) {
+          return { source: "bitfinex", providerGroup: "bitfinex", value: val, observedAtMs: obsMs };
+        }
+        errors.push(`bitfinex:invalid(${val},${obsMs})`);
       } catch (err) {
         errors.push(`bitfinex:${err instanceof Error ? err.message : String(err)}`);
       }
@@ -96,13 +116,48 @@ async function fetchUsdGtqQuotes(): Promise<{ samples: QuoteSample[]; errors: st
     (async () => {
       try {
         const data = (await fetchJsonWithTimeout(
-          "https://open.er-api.com/v6/latest/USD",
-        )) as { result?: string; rates?: Record<string, number> };
+          "https://api.fxratesapi.com/latest?base=USD&currencies=GTQ",
+        )) as { timestamp?: number; date?: string; rates?: Record<string, number> };
         const val = Number(data?.rates?.GTQ);
-        if (Number.isFinite(val) && val >= 5.0 && val <= 15.0) {
-          return { source: "open_er_api", value: val };
+        const obsMs = Number.isFinite(Number(data?.timestamp))
+          ? Number(data.timestamp) * 1000
+          : Date.parse(String(data?.date ?? ""));
+        if (Number.isFinite(val) && Number.isFinite(obsMs) && obsMs > 0) {
+          return { source: "fxratesapi", providerGroup: "fxratesapi", value: val, observedAtMs: obsMs };
         }
-        errors.push(`open_er_api:out_of_range(${val})`);
+        errors.push(`fxratesapi:invalid(${val},${obsMs})`);
+      } catch (err) {
+        errors.push(`fxratesapi:${err instanceof Error ? err.message : String(err)}`);
+      }
+      return null;
+    })(),
+    (async () => {
+      try {
+        const data = (await fetchJsonWithTimeout(
+          "https://www.floatrates.com/daily/usd.json",
+        )) as { gtq?: { rate?: number; date?: string } };
+        const val = Number(data?.gtq?.rate);
+        const obsMs = Date.parse(String(data?.gtq?.date ?? ""));
+        if (Number.isFinite(val) && Number.isFinite(obsMs) && obsMs > 0) {
+          return { source: "floatrates", providerGroup: "floatrates", value: val, observedAtMs: obsMs };
+        }
+        errors.push(`floatrates:invalid(${val},${obsMs})`);
+      } catch (err) {
+        errors.push(`floatrates:${err instanceof Error ? err.message : String(err)}`);
+      }
+      return null;
+    })(),
+    (async () => {
+      try {
+        const data = (await fetchJsonWithTimeout(
+          "https://open.er-api.com/v6/latest/USD",
+        )) as { time_last_update_unix?: number; rates?: Record<string, number> };
+        const val = Number(data?.rates?.GTQ);
+        const obsMs = Number(data?.time_last_update_unix) * 1000;
+        if (Number.isFinite(val) && Number.isFinite(obsMs) && obsMs > 0) {
+          return { source: "open_er_api", providerGroup: "exchangerate_api_group", value: val, observedAtMs: obsMs };
+        }
+        errors.push(`open_er_api:invalid(${val},${obsMs})`);
       } catch (err) {
         errors.push(`open_er_api:${err instanceof Error ? err.message : String(err)}`);
       }
@@ -111,28 +166,17 @@ async function fetchUsdGtqQuotes(): Promise<{ samples: QuoteSample[]; errors: st
     (async () => {
       try {
         const data = (await fetchJsonWithTimeout(
-          "https://api.exchangerate-api.com/v4/latest/USD",
-        )) as { rates?: Record<string, number> };
-        const val = Number(data?.rates?.GTQ);
-        if (Number.isFinite(val) && val >= 5.0 && val <= 15.0) {
-          return { source: "exchangerate_api", value: val };
-        }
-        errors.push(`exchangerate_api:out_of_range(${val})`);
-      } catch (err) {
-        errors.push(`exchangerate_api:${err instanceof Error ? err.message : String(err)}`);
-      }
-      return null;
-    })(),
-    (async () => {
-      try {
-        const data = (await fetchJsonWithTimeout(
           "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json",
-        )) as { usd?: Record<string, number> };
+        )) as { date?: string; usd?: Record<string, number> };
         const val = Number(data?.usd?.gtq);
-        if (Number.isFinite(val) && val >= 5.0 && val <= 15.0) {
-          return { source: "fawaz_currency_api", value: val };
+        const dateStr = String(data?.date ?? "").trim();
+        const obsMs = /^\d{4}-\d{2}-\d{2}$/.test(dateStr)
+          ? Date.parse(`${dateStr}T12:00:00Z`)
+          : Date.parse(dateStr);
+        if (Number.isFinite(val) && Number.isFinite(obsMs) && obsMs > 0) {
+          return { source: "fawaz_currency_api", providerGroup: "fawaz_currency_api", value: val, observedAtMs: obsMs };
         }
-        errors.push(`fawaz_currency_api:out_of_range(${val})`);
+        errors.push(`fawaz_currency_api:invalid(${val},${obsMs})`);
       } catch (err) {
         errors.push(`fawaz_currency_api:${err instanceof Error ? err.message : String(err)}`);
       }
@@ -144,39 +188,6 @@ async function fetchUsdGtqQuotes(): Promise<{ samples: QuoteSample[]; errors: st
   return {
     samples: settled.filter((s): s is QuoteSample => s !== null),
     errors,
-  };
-}
-
-function consolidateSamples(samples: QuoteSample[], maxSpreadRatio = 0.03): {
-  ok: boolean;
-  value?: number;
-  sources?: string;
-  reason?: string;
-} {
-  if (samples.length === 0) {
-    return { ok: false, reason: "Ninguna fuente verificada respondio con un valor valido." };
-  }
-  const sorted = [...samples].sort((a, b) => a.value - b.value);
-  const mid = Math.floor(sorted.length / 2);
-  const median =
-    sorted.length % 2 === 1
-      ? sorted[mid].value
-      : (sorted[mid - 1].value + sorted[mid].value) / 2;
-
-  if (sorted.length >= 2) {
-    const spread = (sorted[sorted.length - 1].value - sorted[0].value) / median;
-    if (spread > maxSpreadRatio) {
-      return {
-        ok: false,
-        reason: `Divergencia anomala (${(spread * 100).toFixed(2)}%) entre fuentes: ${sorted.map((s) => `${s.source}=${s.value}`).join(", ")}`,
-      };
-    }
-  }
-
-  return {
-    ok: true,
-    value: median,
-    sources: samples.map((s) => s.source).join("+"),
   };
 }
 
@@ -218,7 +229,6 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
-    // Check current cached row to avoid spamming upstream APIs (< 60s old)
     const currentRes = await fetch(
       `${supabaseUrl}/rest/v1/wallet_market_rates?id=eq.xaut_gtq&select=*`,
       {
@@ -255,22 +265,43 @@ Deno.serve(async (req: Request) => {
       }
     }
 
+    const nowMs = Date.now();
     const [xautResult, fxResult] = await Promise.all([
       fetchXautUsdQuotes(),
       fetchUsdGtqQuotes(),
     ]);
 
-    const xautConsolidated = consolidateSamples(xautResult.samples, 0.03);
-    const fxConsolidated = consolidateSamples(fxResult.samples, 0.03);
+    const xautConsolidated = consolidateSamples(xautResult.samples, {
+      minSources: 2,
+      maxSpreadRatio: MAX_SPREAD_RATIO,
+      minValue: 500,
+      maxValue: 50000,
+      maxAgeMs: XAUT_MAX_AGE_MS,
+      nowMs,
+    });
+
+    const fxConsolidated = consolidateSamples(fxResult.samples, {
+      minSources: 2,
+      maxSpreadRatio: MAX_SPREAD_RATIO,
+      minValue: 5.0,
+      maxValue: 15.0,
+      maxAgeMs: FX_MAX_AGE_MS,
+      nowMs,
+    });
 
     if (!xautConsolidated.ok || !fxConsolidated.ok) {
       const errMsg = [
-        !xautConsolidated.ok ? `XAUt/USD: ${xautConsolidated.reason} [${xautResult.errors.join("; ")}]` : null,
-        !fxConsolidated.ok ? `USD/GTQ: ${fxConsolidated.reason} [${fxResult.errors.join("; ")}]` : null,
+        !xautConsolidated.ok
+          ? `XAUt/USD (${xautConsolidated.code}): ${xautConsolidated.reason} [err: ${xautResult.errors.join("; ")}; rej: ${xautConsolidated.rejected.join("; ")}]`
+          : null,
+        !fxConsolidated.ok
+          ? `USD/GTQ (${fxConsolidated.code}): ${fxConsolidated.reason} [err: ${fxResult.errors.join("; ")}; rej: ${fxConsolidated.rejected.join("; ")}]`
+          : null,
       ]
         .filter(Boolean)
         .join(" | ");
 
+      // Falla cerrada inmediata: revoca is_live_verified = false y bloquea retiros
       await callServiceRpc(supabaseUrl, serviceKey, "record_xaut_market_rate_sync_error", {
         p_error: errMsg,
       }).catch(() => {});
@@ -278,8 +309,11 @@ Deno.serve(async (req: Request) => {
       return new Response(
         JSON.stringify({
           ok: false,
+          verified: false,
+          withdrawals_blocked: true,
           error: errMsg,
-          withdrawals_blocked_on_expiry: true,
+          xaut: xautConsolidated,
+          fx: fxConsolidated,
         }),
         { status: 503, headers: CORS_HEADERS },
       );
@@ -303,10 +337,8 @@ Deno.serve(async (req: Request) => {
         ok: true,
         cached: false,
         rate: updatedRate,
-        samples: {
-          xaut: xautResult.samples,
-          fx: fxResult.samples,
-        },
+        xaut: xautConsolidated,
+        fx: fxConsolidated,
       }),
       { status: 200, headers: CORS_HEADERS },
     );
@@ -316,7 +348,7 @@ Deno.serve(async (req: Request) => {
       p_error: msg,
     }).catch(() => {});
     return new Response(
-      JSON.stringify({ ok: false, error: msg }),
+      JSON.stringify({ ok: false, verified: false, withdrawals_blocked: true, error: msg }),
       { status: 500, headers: CORS_HEADERS },
     );
   }
