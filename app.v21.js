@@ -9478,6 +9478,9 @@ function initAdminView() {
 
     // Inicializar visualmente la lista de destinatarios del airdrop
     renderAdminAirdropComponents();
+    if (typeof loadAdminXautReserveControl === 'function') {
+        loadAdminXautReserveControl(false);
+    }
 
     // Cargar precio de Tether Gold (XAUt) en segundo plano una sola vez al inicializar la vista de administración
     fetchXautPriceForAirdrop().then(() => {
@@ -12297,6 +12300,194 @@ function syncCommercialPricingGridUI() {
             }
         }
     });
+}
+
+let adminXautReserveState = {
+    loaded: false,
+    real_withdrawals_enabled: false,
+    overview: null
+};
+
+/**
+ * Carga desde Supabase el resumen global de pasivo XAUt real, conciliación y estado del interruptor de retiros reales.
+ */
+async function loadAdminXautReserveControl(forceOracleRefresh = false) {
+    const pillEl = document.getElementById('admin-xaut-withdrawals-pill');
+    const realXautEl = document.getElementById('admin-reserve-real-xaut');
+    const breakdownEl = document.getElementById('admin-reserve-real-breakdown');
+    const valGtqEl = document.getElementById('admin-reserve-value-gtq');
+    const valUsdEl = document.getElementById('admin-reserve-value-usd');
+    const pendCntEl = document.getElementById('admin-reserve-pending-count');
+    const pendGtqEl = document.getElementById('admin-reserve-pending-gtq');
+    const oracleEl = document.getElementById('admin-reserve-oracle-status');
+    const reconEl = document.getElementById('admin-reserve-reconciliation');
+    const toggleBtn = document.getElementById('admin-xaut-withdrawals-toggle-btn');
+    const feedbackEl = document.getElementById('admin-xaut-withdrawals-feedback');
+
+    if (!pillEl) return;
+
+    if (!isSupabaseActive || !supabaseClient) {
+        if (feedbackEl) feedbackEl.innerText = 'Requiere conexión activa con Supabase (sesión de administrador).';
+        return;
+    }
+
+    try {
+        if (forceOracleRefresh) {
+            try {
+                await supabaseClient.functions.invoke('sync-xaut-market-rates', { body: {} });
+            } catch (syncErr) {
+                console.warn('No se pudo forzar refresco del oráculo:', syncErr);
+            }
+        }
+
+        const { data, error } = await supabaseClient.rpc('get_admin_xaut_reserve_overview');
+        if (error || !data) {
+            if (feedbackEl) {
+                feedbackEl.style.color = '#ffb4ae';
+                feedbackEl.innerText = `No se pudo cargar el estado de reservas: ${(error && error.message) || 'sin respuesta del servidor'}`;
+            }
+            return;
+        }
+
+        adminXautReserveState.loaded = true;
+        adminXautReserveState.overview = data;
+        const rate = data.market_rate || {};
+        const enabled = rate.real_withdrawals_enabled === true;
+        adminXautReserveState.real_withdrawals_enabled = enabled;
+
+        if (realXautEl) realXautEl.innerText = `${Number(data.total_real_xaut || 0).toFixed(4)} XAUt`;
+        if (breakdownEl) {
+            breakdownEl.innerText = `Crédito interno: ${Number(data.total_credito_interno_xaut || 0).toFixed(4)} · Custodiado: ${Number(data.total_oro_custodiado_xaut || 0).toFixed(4)} · Simulado (aparte): ${Number(data.total_simulado_xaut || 0).toFixed(4)}`;
+        }
+        if (valGtqEl) valGtqEl.innerText = `Q${formatNumber(Number(data.total_real_gtq || 0).toFixed(2))}`;
+        if (valUsdEl) {
+            const px = Number(rate.xaut_price_usd || 0);
+            const fx = Number(rate.exchange_rate_gtq || 0);
+            valUsdEl.innerText = `$${formatNumber(Number(data.total_real_usd || 0).toFixed(2))} USD ($${formatNumber(px.toFixed(2))} × Q${fx.toFixed(4)})`;
+        }
+        if (pendCntEl) {
+            const pc = Number(data.pending_withdrawals_count || 0);
+            pendCntEl.innerText = `${pc} ${pc === 1 ? 'solicitud' : 'solicitudes'}`;
+        }
+        if (pendGtqEl) {
+            pendGtqEl.innerText = `Neto pendiente: Q${formatNumber(Number(data.pending_withdrawals_net_gtq || 0).toFixed(2))} (${Number(data.pending_withdrawals_xaut || 0).toFixed(4)} XAUt)`;
+        }
+        if (oracleEl) {
+            if (rate.is_fresh) {
+                oracleEl.style.color = '#5ef289';
+                oracleEl.innerText = `🟢 Vigente (${rate.xaut_source_count || 0} XAUt · ${rate.fx_source_count || 0} FX)`;
+            } else {
+                oracleEl.style.color = '#ff6961';
+                oracleEl.innerText = '🔴 Cotización vencida / sin quórum';
+            }
+        }
+        if (reconEl) {
+            const fully = data.fully_reconciled === true;
+            const unrec = Number(data.unreconciled_wallets_count || 0);
+            reconEl.style.color = fully ? '#a8f5be' : '#ffb4ae';
+            reconEl.innerText = fully
+                ? `✅ Libro mayor 100% conciliado (${Number(data.wallets_with_real_balance || 0)} billeteras con saldo real)`
+                : `⚠️ ${unrec} billetera(s) con descuadre respecto al libro mayor`;
+        }
+
+        if (enabled) {
+            pillEl.style.background = 'rgba(52, 199, 89, 0.16)';
+            pillEl.style.borderColor = 'rgba(52, 199, 89, 0.55)';
+            pillEl.style.color = '#a8f5be';
+            pillEl.innerText = '🟢 RETIROS REALES HABILITADOS';
+            if (toggleBtn) {
+                toggleBtn.style.background = 'rgba(255, 59, 48, 0.18)';
+                toggleBtn.style.borderColor = 'rgba(255, 59, 48, 0.55)';
+                toggleBtn.style.color = '#ffb4ae';
+                toggleBtn.innerText = '🛑 PAUSAR RETIROS REALES (EMERGENCIA)';
+            }
+            if (feedbackEl) {
+                feedbackEl.style.color = '#a8f5be';
+                feedbackEl.innerText = rate.is_fresh
+                    ? 'Retiros reales habilitados: los socios con saldo real pueden solicitar retiros mientras el oráculo mantenga quórum vigente.'
+                    : `Retiros habilitados en interruptor, pero bloqueados temporalmente por el oráculo: ${rate.block_reason || 'cotización sin quórum vigente'}.`;
+            }
+        } else {
+            pillEl.style.background = 'rgba(255, 59, 48, 0.16)';
+            pillEl.style.borderColor = 'rgba(255, 59, 48, 0.55)';
+            pillEl.style.color = '#ffb4ae';
+            pillEl.innerText = '🔴 RETIROS REALES PAUSADOS';
+            if (toggleBtn) {
+                toggleBtn.style.background = 'rgba(52, 199, 89, 0.18)';
+                toggleBtn.style.borderColor = 'rgba(52, 199, 89, 0.55)';
+                toggleBtn.style.color = '#a8f5be';
+                toggleBtn.innerText = '🔓 HABILITAR RETIROS REALES';
+            }
+            if (feedbackEl) {
+                feedbackEl.style.color = '#ffb4ae';
+                feedbackEl.innerText = `Estado actual: ${rate.block_reason || 'Retiros reales deshabilitados hasta verificar la conciliación del respaldo y las reservas disponibles.'}`;
+            }
+        }
+    } catch (err) {
+        console.error('Error cargando control de reservas XAUt:', err);
+    }
+}
+
+/**
+ * Activa o pausa los retiros bancarios reales de XAUt directamente en Supabase (solo administrador autorizado).
+ */
+async function toggleAdminRealWithdrawals() {
+    if (!isSupabaseActive || !supabaseClient) {
+        alert('⚠️ Requiere conexión activa con Supabase.');
+        return;
+    }
+
+    const currentlyEnabled = adminXautReserveState.real_withdrawals_enabled === true;
+    const targetEnabled = !currentlyEnabled;
+    const reasonInput = document.getElementById('admin-xaut-withdrawals-reason');
+    const customReason = reasonInput ? reasonInput.value.trim() : '';
+
+    const ov = adminXautReserveState.overview || {};
+    const confirmMsg = targetEnabled
+        ? `¿Confirmas HABILITAR los retiros reales bancarios de XAUt?\n\n` +
+          `• Pasivo real en circulación: ${Number(ov.total_real_xaut || 0).toFixed(4)} XAUt\n` +
+          `• Respaldo equivalente: Q${formatNumber(Number(ov.total_real_gtq || 0).toFixed(2))} ($${formatNumber(Number(ov.total_real_usd || 0).toFixed(2))} USD)\n` +
+          `• Libro mayor conciliado: ${ov.fully_reconciled ? 'SÍ (100%)' : 'REVISAR DESCUADRE'}\n\n` +
+          `Confirma solo si ya verificaste el respaldo y la liquidez bancaria disponible.`
+        : `¿Confirmas PAUSAR inmediatamente todos los retiros reales bancarios de XAUt en la plataforma?\n\n` +
+          `Ningún usuario podrá enviar nuevas solicitudes de retiro hasta que vuelvas a habilitarlos.`;
+
+    if (!confirm(confirmMsg)) return;
+
+    const btn = document.getElementById('admin-xaut-withdrawals-toggle-btn');
+    if (btn) btn.disabled = true;
+
+    try {
+        const finalReason = customReason || (targetEnabled
+            ? 'Retiros reales habilitados por administración tras verificar respaldo y reservas disponibles.'
+            : 'Retiros reales pausados temporalmente por administración.');
+
+        const { data, error } = await supabaseClient.rpc('set_real_withdrawals_enabled', {
+            p_enabled: targetEnabled,
+            p_reason: finalReason
+        });
+
+        if (error || !data) {
+            alert(`⚠️ OPERACIÓN RECHAZADA POR EL SERVIDOR:\n${(error && error.message) || 'No se pudo actualizar el interruptor.'}`);
+            return;
+        }
+
+        if (reasonInput) reasonInput.value = '';
+        if (typeof appendAdminLog === 'function') {
+            appendAdminLog('SECURITY', `withdrawal_switch: Retiros reales XAUt ${targetEnabled ? 'HABILITADOS' : 'PAUSADOS'} por administrador (${finalReason}).`, false);
+        }
+
+        await loadAdminXautReserveControl(false);
+        if (typeof syncServerWalletState === 'function') {
+            await syncServerWalletState({ skipEdgeSync: true });
+        }
+        alert(`✅ Interruptor actualizado en el servidor: retiros reales ${targetEnabled ? 'HABILITADOS' : 'PAUSADOS'}.`);
+    } catch (err) {
+        console.error('Error actualizando interruptor de retiros reales:', err);
+        alert('⚠️ Error de red al actualizar el interruptor en Supabase.');
+    } finally {
+        if (btn) btn.disabled = false;
+    }
 }
 
 let serverWalletMarketRate = {

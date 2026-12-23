@@ -1647,6 +1647,99 @@ $$;
 REVOKE ALL ON FUNCTION public.get_my_xaut_wallet_summary() FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.get_my_xaut_wallet_summary() TO authenticated;
 
+CREATE OR REPLACE FUNCTION public.get_admin_xaut_reserve_overview()
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_total_credito numeric(18, 8) := 0;
+    v_total_oro numeric(18, 8) := 0;
+    v_total_real numeric(18, 8) := 0;
+    v_total_sim numeric(18, 8) := 0;
+    v_real_wallets integer := 0;
+    v_pending_count integer := 0;
+    v_pending_xaut numeric(18, 8) := 0;
+    v_pending_net_gtq numeric(14, 2) := 0;
+    v_unreconciled integer := 0;
+    v_rate jsonb;
+    v_xaut_usd numeric(12, 2) := 0;
+    v_fx_gtq numeric(10, 4) := 0;
+    v_total_real_usd numeric(14, 2) := 0;
+    v_total_real_gtq numeric(14, 2) := 0;
+BEGIN
+    IF NOT public.is_valorgt_admin() THEN
+        RAISE EXCEPTION 'Acceso denegado: solo un administrador autorizado puede consultar el resumen global de reservas XAUt.';
+    END IF;
+
+    SELECT
+        coalesce(sum(balance_credito_interno), 0),
+        coalesce(sum(balance_oro_custodiado), 0),
+        coalesce(sum(balance_xaut), 0),
+        coalesce(sum(balance_simulado), 0),
+        count(*) FILTER (WHERE balance_xaut > 0)
+      INTO v_total_credito, v_total_oro, v_total_real, v_total_sim, v_real_wallets
+      FROM public.saldos_oro;
+
+    SELECT
+        count(*),
+        coalesce(sum(amount_xaut), 0),
+        coalesce(sum(net_gtq), 0)
+      INTO v_pending_count, v_pending_xaut, v_pending_net_gtq
+      FROM public.withdrawal_requests
+     WHERE status = 'pendiente';
+
+    WITH ledger AS (
+        SELECT
+            usuario_id,
+            coalesce(sum(CASE WHEN asset_mode = 'credito_interno' THEN coalesce(delta_xaut, CASE WHEN tipo = 'canje' THEN -monto_xaut ELSE monto_xaut END) ELSE 0 END), 0) AS led_credito,
+            coalesce(sum(CASE WHEN asset_mode = 'oro_custodiado' THEN coalesce(delta_xaut, CASE WHEN tipo = 'canje' THEN -monto_xaut ELSE monto_xaut END) ELSE 0 END), 0) AS led_oro,
+            coalesce(sum(CASE WHEN asset_mode = 'simulado' THEN coalesce(delta_xaut, CASE WHEN tipo = 'canje' THEN -monto_xaut ELSE monto_xaut END) ELSE 0 END), 0) AS led_sim
+        FROM public.historial_oro
+        GROUP BY usuario_id
+    )
+    SELECT count(*)
+      INTO v_unreconciled
+      FROM public.saldos_oro s
+      FULL OUTER JOIN ledger l ON l.usuario_id = s.usuario_id
+     WHERE coalesce(s.balance_credito_interno, 0) IS DISTINCT FROM coalesce(l.led_credito, 0)
+        OR coalesce(s.balance_oro_custodiado, 0) IS DISTINCT FROM coalesce(l.led_oro, 0)
+        OR coalesce(s.balance_simulado, 0) IS DISTINCT FROM coalesce(l.led_sim, 0);
+
+    v_rate := public.get_xaut_market_rate_status();
+    v_xaut_usd := coalesce((v_rate->>'xaut_price_usd')::numeric, 0);
+    v_fx_gtq := coalesce((v_rate->>'exchange_rate_gtq')::numeric, 0);
+
+    IF v_xaut_usd > 0 THEN
+        v_total_real_usd := round(v_total_real * v_xaut_usd, 2);
+        IF v_fx_gtq > 0 THEN
+            v_total_real_gtq := round(v_total_real_usd * v_fx_gtq, 2);
+        END IF;
+    END IF;
+
+    RETURN jsonb_build_object(
+        'total_credito_interno_xaut', v_total_credito,
+        'total_oro_custodiado_xaut', v_total_oro,
+        'total_real_xaut', v_total_real,
+        'total_simulado_xaut', v_total_sim,
+        'wallets_with_real_balance', v_real_wallets,
+        'total_real_usd', v_total_real_usd,
+        'total_real_gtq', v_total_real_gtq,
+        'pending_withdrawals_count', v_pending_count,
+        'pending_withdrawals_xaut', v_pending_xaut,
+        'pending_withdrawals_net_gtq', v_pending_net_gtq,
+        'unreconciled_wallets_count', v_unreconciled,
+        'fully_reconciled', (v_unreconciled = 0),
+        'market_rate', v_rate
+    );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.get_admin_xaut_reserve_overview() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.get_admin_xaut_reserve_overview() TO authenticated;
+
 -- 9. SINCRONIZACIÓN PROGRAMADA DE COTIZACIONES VERIFICADAS (EDGE FUNCTION + PG_CRON)
 -- Desplegar supabase/functions/sync-xaut-market-rates/index.ts y programar cada 10 minutos
 -- (sin hardcodear claves en el repositorio; reemplazar <PROJECT_REF> y <PUBLISHABLE_OR_ANON_JWT>):

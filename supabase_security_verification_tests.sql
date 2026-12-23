@@ -286,6 +286,9 @@ BEGIN
     BEGIN PERFORM public.set_real_withdrawals_enabled(true, 'hack'); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := true; END;
     v_res := v_res || jsonb_build_object('wallet_non_admin_cannot_enable_withdrawals', v_ok);
 
+    BEGIN PERFORM public.get_admin_xaut_reserve_overview(); v_ok := false; EXCEPTION WHEN OTHERS THEN v_ok := true; END;
+    v_res := v_res || jsonb_build_object('wallet_non_admin_cannot_read_reserve_overview', v_ok);
+
     -- Habilitar temporalmente retiros reales SOLO dentro de esta transacción revertida para probar quorum, discordancia y flujo de retiro
     PERFORM set_config('request.jwt.claims', json_build_object('sub', v_admin.id::text, 'email', v_admin.email, 'role', 'authenticated')::text, true);
     PERFORM public.set_real_withdrawals_enabled(true, 'Prueba reproducible con rollback');

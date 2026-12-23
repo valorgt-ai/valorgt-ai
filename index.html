@@ -4484,6 +4484,56 @@
                     <!-- PESTAÑA A: GENERAL (PARTE 1) -->
                     <div id="admin-tab-content-general" class="admin-tab-content">
 
+                    <!-- CARD: INTERRUPTOR MAESTRO DE RETIROS REALES Y CONCILIACIÓN DE RESPALDO XAUT -->
+                    <div id="admin-xaut-reserve-control-card" class="card glassmorphism col-card border-gold" style="margin-bottom: 20px; width: 100%; border-color: rgba(255, 215, 0, 0.32) !important; box-shadow: 0 0 22px rgba(255, 215, 0, 0.08) !important;">
+                        <div class="card-header border-gold" style="border-bottom: 1px solid rgba(255, 215, 0, 0.16); padding-bottom: 12px; margin-bottom: 14px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;">
+                            <div style="display: flex; align-items: center; gap: 10px;">
+                                <div class="header-icon gold" style="color: #ffd700; border-color: rgba(255, 215, 0, 0.35);"><i data-lucide="shield-check"></i></div>
+                                <div>
+                                    <h2 style="color: #ffd700 !important; font-size: 1.08rem !important; margin: 0;">Control Maestro de Retiros Reales y Respaldo XAUt</h2>
+                                    <span class="font-mono" style="font-size: 0.64rem; color: var(--text-muted);">CONCILIACIÓN EN VIVO DE PASIVO REAL, ORÁCULO VERIFICADO E INTERRUPTOR DE EMERGENCIA</span>
+                                </div>
+                            </div>
+                            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                                <span id="admin-xaut-withdrawals-pill" class="font-mono" style="padding: 4px 10px; border-radius: 999px; font-size: 0.7rem; font-weight: 800; background: rgba(255, 59, 48, 0.16); border: 1px solid rgba(255, 59, 48, 0.55); color: #ffb4ae;">🔴 RETIROS REALES PAUSADOS</span>
+                                <button type="button" onclick="loadAdminXautReserveControl(true)" class="btn-micro-cyber font-mono" style="padding: 5px 10px; font-size: 0.68rem; border-radius: 6px; border: 1px solid rgba(0, 240, 255, 0.35); background: rgba(0, 240, 255, 0.08); color: var(--cyan); cursor: pointer;">🔄 Actualizar</button>
+                            </div>
+                        </div>
+
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 14px;">
+                            <div style="background: rgba(0,0,0,0.34); border: 1px solid rgba(255,215,0,0.18); border-radius: 8px; padding: 12px;">
+                                <div class="font-mono" style="font-size: 0.64rem; color: var(--text-muted); text-transform: uppercase;">Pasivo Real en Circulación</div>
+                                <div id="admin-reserve-real-xaut" class="font-mono" style="font-size: 1.12rem; font-weight: 800; color: #ffd700; margin-top: 4px;">0.0000 XAUt</div>
+                                <div id="admin-reserve-real-breakdown" class="font-mono" style="font-size: 0.63rem; color: var(--text-secondary); margin-top: 4px; line-height: 1.35;">Crédito interno: 0.0000 · Custodiado: 0.0000</div>
+                            </div>
+                            <div style="background: rgba(0,0,0,0.34); border: 1px solid rgba(0,240,255,0.18); border-radius: 8px; padding: 12px;">
+                                <div class="font-mono" style="font-size: 0.64rem; color: var(--text-muted); text-transform: uppercase;">Respaldo Requerido (GTQ / USD)</div>
+                                <div id="admin-reserve-value-gtq" class="font-mono" style="font-size: 1.12rem; font-weight: 800; color: #ffffff; margin-top: 4px;">Q0.00</div>
+                                <div id="admin-reserve-value-usd" class="font-mono" style="font-size: 0.63rem; color: var(--cyan); margin-top: 4px;">$0.00 USD a cotización verificada</div>
+                            </div>
+                            <div style="background: rgba(0,0,0,0.34); border: 1px solid rgba(255,255,255,0.12); border-radius: 8px; padding: 12px;">
+                                <div class="font-mono" style="font-size: 0.64rem; color: var(--text-muted); text-transform: uppercase;">Retiros Pendientes</div>
+                                <div id="admin-reserve-pending-count" class="font-mono" style="font-size: 1.12rem; font-weight: 800; color: #fff; margin-top: 4px;">0 solicitudes</div>
+                                <div id="admin-reserve-pending-gtq" class="font-mono" style="font-size: 0.63rem; color: var(--text-secondary); margin-top: 4px;">Neto pendiente: Q0.00</div>
+                            </div>
+                            <div style="background: rgba(0,0,0,0.34); border: 1px solid rgba(52,199,89,0.2); border-radius: 8px; padding: 12px;">
+                                <div class="font-mono" style="font-size: 0.64rem; color: var(--text-muted); text-transform: uppercase;">Oráculo y Conciliación</div>
+                                <div id="admin-reserve-oracle-status" class="font-mono" style="font-size: 0.82rem; font-weight: 800; color: #5ef289; margin-top: 5px;">Verificando...</div>
+                                <div id="admin-reserve-reconciliation" class="font-mono" style="font-size: 0.63rem; color: var(--text-secondary); margin-top: 4px; line-height: 1.35;">Libro mayor: pendiente de lectura</div>
+                            </div>
+                        </div>
+
+                        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding-top: 10px; border-top: 1px dashed rgba(255,215,0,0.18);">
+                            <input type="text" id="admin-xaut-withdrawals-reason" placeholder="Motivo / nota de auditoría (ej. Reservas verificadas en banco o Pausa de mantenimiento)" style="flex: 1 1 260px; padding: 10px 12px; font-size: 0.78rem; background: rgba(0,0,0,0.45); border: 1px solid rgba(255,255,255,0.18); color: #fff; border-radius: 6px; font-family: var(--font-mono); outline: none;">
+                            <button type="button" id="admin-xaut-withdrawals-toggle-btn" onclick="toggleAdminRealWithdrawals()" style="flex: 0 1 auto; padding: 10px 16px; font-size: 0.78rem; font-weight: 800; border-radius: 6px; border: 1px solid rgba(52,199,89,0.55); background: rgba(52,199,89,0.18); color: #a8f5be; cursor: pointer; font-family: var(--font-mono); letter-spacing: 0.4px; white-space: nowrap;">
+                                🔓 HABILITAR RETIROS REALES
+                            </button>
+                        </div>
+                        <div id="admin-xaut-withdrawals-feedback" class="font-mono" style="margin-top: 8px; font-size: 0.68rem; color: #ffb4ae; line-height: 1.4;">
+                            Estado actual: Retiros reales deshabilitados hasta verificar la conciliación del respaldo y las reservas disponibles.
+                        </div>
+                    </div>
+
                     <!-- CARD INTEGRAL DE LANZAMIENTO DE AIRDROPS DE ORO DIGITAL (PRIORIZADO Y HORIZONTAL) -->
                     <div class="card glassmorphism col-card border-white" style="margin-bottom: 20px; width: 100%; box-shadow: 0 0 20px rgba(255, 255, 255, 0.08) !important;">
                         <div class="card-header border-white" style="border-bottom: 1px solid rgba(255,255,255,0.05); padding-bottom: 12px; margin-bottom: 15px;">
@@ -5687,7 +5737,7 @@
     <script src="mockData.js?v=12.0"></script>
     <script src="charts.js?v=12.0"></script>
     <script src="map.js?v=13.0"></script>
-    <script src="app.v21.js?v=23.5"></script>
+    <script src="app.v21.js?v=23.6"></script>
     <script>
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', function() {
